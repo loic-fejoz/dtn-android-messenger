@@ -201,6 +201,12 @@ class MainActivity : ComponentActivity() {
                                         onBack = { navController.popBackStack() },
                                     )
                                 }
+                                ViewerType.ATLAS -> {
+                                    AtlasScreen(
+                                        serviceEid = serviceEid,
+                                        onBack = { navController.popBackStack() },
+                                    )
+                                }
                                 else -> {
                                     Scaffold(
                                         containerColor = CharcoalBg,

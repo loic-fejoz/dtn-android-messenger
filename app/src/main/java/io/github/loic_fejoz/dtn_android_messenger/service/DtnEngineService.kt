@@ -37,12 +37,14 @@ class DtnEngineService : Service() {
     private val bpsecKeyDao: BpsecKeyDao by inject()
     private val logDao: SystemLogDao by inject()
     private val senmlEntryDao: SenmlEntryDao by inject()
+    private val atlasHeardDao: AtlasHeardDao by inject()
     private val outboxRepository: io.github.loic_fejoz.dtn_android_messenger.data.repository.BundleOutboxRepository by inject()
     private val timeProvider: io.github.loic_fejoz.dtn_android_messenger.util.TimeProvider by inject()
 
     private lateinit var tcpClAdapter: TcpClAdapter
     private lateinit var bluetoothAdapter: BluetoothClassicAdapter
     private lateinit var fileClaAdapter: FileClaAdapter
+    private lateinit var atlasDirectoryService: AtlasDirectoryService
     private lateinit var outboxDispatcher: OutboxDispatcher
     private val adapters = mutableListOf<ConvergenceLayerAdapter>()
 
@@ -182,6 +184,37 @@ class DtnEngineService : Service() {
         tcpClAdapter = TcpClAdapter(context = this, port = 5051, logDao = logDao)
         bluetoothAdapter = BluetoothClassicAdapter(context = this, logDao = logDao)
         fileClaAdapter = FileClaAdapter(context = this, logDao = logDao)
+        atlasDirectoryService =
+            AtlasDirectoryService(
+                atlasHeardDao = atlasHeardDao,
+                convergenceProfileDao = convergenceProfileDao,
+                routingRuleDao = routingRuleDao,
+                timeProvider = timeProvider,
+            )
+
+        val peerHeardHandler: (String?, String, String, String, AtlasProtocol.HeardSource) -> Unit =
+            { nodeEid, address, claName, claType, source ->
+                val callsign =
+                    nodeEid
+                        ?.removePrefix("dtn://")
+                        ?.substringBefore('/')
+                        ?.takeIf { it.isNotBlank() }
+                        ?: address
+                val atlasCfg = io.github.loic_fejoz.dtn_android_messenger.util.PreferencesHelper.getAtlasConfig(this)
+                serviceScope.launch {
+                    atlasDirectoryService.recordHeard(
+                        callsign = callsign,
+                        nodeId = nodeEid,
+                        claName = claName,
+                        claType = claType,
+                        source = source,
+                        verified = nodeEid != null,
+                        maxEntries = atlasCfg.maxHeardEntries,
+                    )
+                }
+            }
+        tcpClAdapter.onPeerHeard = peerHeardHandler
+        bluetoothAdapter.onPeerHeard = peerHeardHandler
 
         adapters.add(tcpClAdapter)
         adapters.add(bluetoothAdapter)
@@ -448,6 +481,25 @@ class DtnEngineService : Service() {
                     trappedAliases = io.github.loic_fejoz.dtn_android_messenger.util.PreferencesHelper.getAprsTrappedAliases(this),
                     recordTreb = io.github.loic_fejoz.dtn_android_messenger.util.PreferencesHelper.isRecordTrebEnabled(this),
                 )
+            val atlasConfig = io.github.loic_fejoz.dtn_android_messenger.util.PreferencesHelper.getAtlasConfig(this)
+
+            // Record heard observation from incoming bundle (PreviousNode or source)
+            val observedNode = bundle.previousNodeBlock?.previousNodeEid?.uri ?: primary.source.uri
+            if (!observedNode.equals("dtn:none", ignoreCase = true) &&
+                !MeshRoutingEngine.isSameNode(observedNode, localNodeBase)
+            ) {
+                val callsign =
+                    observedNode.removePrefix("dtn://").substringBefore('/').takeIf { it.isNotBlank() } ?: observedNode
+                atlasDirectoryService.recordHeard(
+                    callsign = callsign,
+                    nodeId = observedNode,
+                    claName = if (bundle.previousNodeBlock != null) "transit" else "bpv7",
+                    claType = "bpv7",
+                    source = AtlasProtocol.HeardSource.PASSIVE_RF,
+                    verified = bpsecStatus == BpsecStatus.VALID,
+                    maxEntries = atlasConfig.maxHeardEntries,
+                )
+            }
 
             val ingress =
                 MeshRoutingEngine.evaluateIngress(
@@ -613,6 +665,36 @@ class DtnEngineService : Service() {
                     updateTrigger.emit(Unit)
 
                     if (!isBibeDecapsulated) {
+                        val isAtlasTarget =
+                            primary.destination.uri.trimEnd('/').endsWith("/atlas", ignoreCase = true) ||
+                                matchedLocalServices.any { it.viewerType == ViewerType.ATLAS }
+                        if (isAtlasTarget) {
+                            val localAtlasEid =
+                                matchedLocalServices.firstOrNull { it.viewerType == ViewerType.ATLAS }?.serviceEid
+                                    ?: "${localNodeBase.trimEnd('/')}/atlas"
+                            val replyPlan =
+                                atlasDirectoryService.handleIncomingAtlasRequest(
+                                    bundle = bundle.copy(payloadBlock = PayloadBlock(data = effectivePayloadBytes)),
+                                    localServiceEid = localAtlasEid,
+                                    routingConfig = routingConfig,
+                                    atlasConfig = atlasConfig,
+                                )
+                            if (replyPlan != null) {
+                                val replyId = UUID.randomUUID().toString()
+                                val replyFile = persistPayloadFile(replyId, replyPlan.payloadBytes)
+                                outboxRepository.enqueuePayloadFile(
+                                    sourceEid = replyPlan.sourceEid,
+                                    destinationEid = replyPlan.destinationEid,
+                                    payloadFile = replyFile,
+                                    bundleId = replyId,
+                                    lifetimeMs = replyPlan.lifetimeMs,
+                                    aprsPath = replyPlan.aprsPath,
+                                    attachEmptyTreb = replyPlan.attachEmptyTreb,
+                                )
+                                log("INFO", "Enqueued /atlas ${replyPlan.format} reply (${replyPlan.payloadBytes.size}B) to ${replyPlan.destinationEid}")
+                                serviceScope.launch { flushQueue() }
+                            }
+                        }
                         notifyLocalServices(matchedLocalServices, record, effectivePayloadBytes, creationTime)
                     }
                     if (shouldForwardBroadcast) {
@@ -794,6 +876,12 @@ class DtnEngineService : Service() {
                 if (file.exists()) file.delete()
                 bundleFragmentDao.delete(frag)
             }
+        }
+
+        try {
+            val atlasCfg = io.github.loic_fejoz.dtn_android_messenger.util.PreferencesHelper.getAtlasConfig(this)
+            atlasDirectoryService.pruneExpiredHeard(atlasCfg.heardTtlSecs)
+        } catch (_: Exception) {
         }
 
         // Auto-prune logs older than 3 days to avoid database disk bloat

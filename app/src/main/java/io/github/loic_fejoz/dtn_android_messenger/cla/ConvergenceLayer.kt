@@ -282,6 +282,9 @@ class TcpClAdapter(
         }
     }
 
+    @Volatile
+    var onPeerHeard: ((nodeEid: String?, address: String, claName: String, claType: String, source: io.github.loic_fejoz.dtn_android_messenger.protocol.AtlasProtocol.HeardSource) -> Unit)? = null
+
     private fun log(
         level: String,
         msg: String,
@@ -393,6 +396,13 @@ class TcpClAdapter(
                 }
                 val peerParams = readSessInitPayload(input)
                 log("INFO", "Inbound SESS_INIT from ${peerParams.nodeId} (keepalive=${peerParams.keepaliveIntervalSec}s, segMru=${peerParams.segmentMru})")
+                onPeerHeard?.invoke(
+                    peerParams.nodeId.takeIf { it.isNotBlank() },
+                    runCatching { socket.remoteAddress.toString() }.getOrDefault("tcp"),
+                    name,
+                    "tcpclv4",
+                    io.github.loic_fejoz.dtn_android_messenger.protocol.AtlasProtocol.HeardSource.CONNECTED,
+                )
                 if (peerParams.keepaliveIntervalSec > 0) {
                     readTimeoutMs = maxOf(peerParams.keepaliveIntervalSec * 2000L, 45_000L)
                 }
@@ -578,7 +588,15 @@ class TcpClAdapter(
                         if (sessInitType != MSG_SESS_INIT) {
                             throw java.io.IOException("Expected SESS_INIT from server, got type $sessInitType")
                         }
-                        readSessInitPayload(input)
+                        val params = readSessInitPayload(input)
+                        onPeerHeard?.invoke(
+                            params.nodeId.takeIf { it.isNotBlank() },
+                            targetAddress,
+                            name,
+                            "tcpclv4",
+                            io.github.loic_fejoz.dtn_android_messenger.protocol.AtlasProtocol.HeardSource.CONNECTED,
+                        )
+                        params
                     }
 
                 val maxSizeBytes = io.github.loic_fejoz.dtn_android_messenger.util.PreferencesHelper.getMaxBundleSizeBytes(context)

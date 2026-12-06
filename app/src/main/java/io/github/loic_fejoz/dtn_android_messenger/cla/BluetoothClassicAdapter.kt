@@ -50,6 +50,9 @@ class BluetoothClassicAdapter(
     private val discoveredPeers = ConcurrentHashMap<String, DiscoveredBtPeer>()
     private var adapterScope: CoroutineScope? = null
 
+    @Volatile
+    var onPeerHeard: ((nodeEid: String?, address: String, claName: String, claType: String, source: io.github.loic_fejoz.dtn_android_messenger.protocol.AtlasProtocol.HeardSource) -> Unit)? = null
+
     fun getDiscoveredPeers(): Map<String, DiscoveredBtPeer> = discoveredPeers.toMap()
 
     private fun getLocalNodeEid(): String? =
@@ -156,6 +159,7 @@ class BluetoothClassicAdapter(
                             peerMru = effectiveMru,
                             lastSeenMs = System.currentTimeMillis(),
                         )
+                    onPeerHeard?.invoke(nodeEid, remoteAddress, name, "bluetooth_cscl", io.github.loic_fejoz.dtn_android_messenger.protocol.AtlasProtocol.HeardSource.SESSION)
                     log("INFO", "CSCL HELLO from $remoteAddress: eid=${nodeEid ?: "<none>"}, peerMru=$effectiveMru")
                 },
                 onLog = { lvl, msg -> log(lvl, msg) },
@@ -229,6 +233,7 @@ class BluetoothClassicAdapter(
                                         peerMru = effectiveMru,
                                         lastSeenMs = System.currentTimeMillis(),
                                     )
+                                onPeerHeard?.invoke(nodeEid, targetAddress, name, "bluetooth_cscl", io.github.loic_fejoz.dtn_android_messenger.protocol.AtlasProtocol.HeardSource.SESSION)
                                 helloReceived.complete(Unit)
                             },
                             onLog = { lvl, msg -> log(lvl, msg) },

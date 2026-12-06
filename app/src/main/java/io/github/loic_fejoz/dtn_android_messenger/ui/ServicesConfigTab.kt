@@ -124,7 +124,7 @@ fun ServicesConfigTab(
                         },
                     )
                     DropdownMenu(expanded = viewerExpanded, onDismissRequest = { viewerExpanded = false }) {
-                        listOf(ViewerType.CHAT, ViewerType.BUNDLE_LIST, ViewerType.SENML_LAST).forEach { v ->
+                        listOf(ViewerType.CHAT, ViewerType.BUNDLE_LIST, ViewerType.SENML_LAST, ViewerType.ATLAS).forEach { v ->
                             DropdownMenuItem(
                                 text = { Text(v.name) },
                                 onClick = {

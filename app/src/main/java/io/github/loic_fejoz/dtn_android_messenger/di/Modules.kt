@@ -20,6 +20,7 @@ val appModule =
                     AppDatabase.MIGRATION_6_7,
                     AppDatabase.MIGRATION_7_8,
                     AppDatabase.MIGRATION_8_9,
+                    AppDatabase.MIGRATION_9_10,
                 )
                 .build()
         }
@@ -32,6 +33,7 @@ val appModule =
         single { get<AppDatabase>().bpsecKeyDao() }
         single { get<AppDatabase>().systemLogDao() }
         single { get<AppDatabase>().senmlEntryDao() }
+        single { get<AppDatabase>().atlasHeardDao() }
         single<io.github.loic_fejoz.dtn_android_messenger.util.TimeProvider> { io.github.loic_fejoz.dtn_android_messenger.util.SystemTimeProvider }
         single {
             io.github.loic_fejoz.dtn_android_messenger.data.repository.BundleOutboxRepository(

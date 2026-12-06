@@ -10,6 +10,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Delete
@@ -33,6 +34,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.edit
@@ -132,6 +134,8 @@ fun RoutingConfigTab(
                 }
             }
         }
+
+        AtlasConfigCard(context = context)
         Card(
             shape = RoundedCornerShape(12.dp),
             colors = CardDefaults.cardColors(containerColor = GlassCardColor),
@@ -207,6 +211,114 @@ fun RoutingConfigTab(
                         Icon(Icons.Default.Delete, contentDescription = "Delete", tint = GlowRed)
                     }
                 }
+            }
+        }
+    }
+}
+
+@Composable
+private fun AtlasConfigCard(context: android.content.Context) {
+    val initial = remember { PreferencesHelper.getAtlasConfig(context) }
+    val prefs = remember { PreferencesHelper.getEncryptedSharedPreferences(context) }
+    var enabled by remember { mutableStateOf(initial.enabled) }
+    var grid by remember { mutableStateOf(initial.grid ?: "") }
+    var rateLimitSecs by remember { mutableStateOf(initial.rateLimitSecs.toString()) }
+    var maxReplyBytes by remember { mutableStateOf(initial.maxReplyBytes.toString()) }
+    var exposeHeard by remember { mutableStateOf(initial.exposeHeard) }
+    var exposeAliases by remember { mutableStateOf(initial.exposeAliases) }
+    var exposeContacts by remember { mutableStateOf(initial.exposeContacts) }
+    var exposeRoutes by remember { mutableStateOf(initial.exposeRoutes) }
+    var excludeHeard by remember { mutableStateOf(initial.excludeHeard.joinToString(",")) }
+    var excludeContacts by remember { mutableStateOf(initial.excludeContacts.joinToString(",")) }
+
+    Card(
+        shape = RoundedCornerShape(12.dp),
+        colors = CardDefaults.cardColors(containerColor = GlassCardColor),
+        border = BorderStroke(1.dp, Color(0x11FFFFFF)),
+    ) {
+        Column(
+            modifier = Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Text("ATLAS DIRECTORY (dtn://<node>/atlas)", fontWeight = FontWeight.Bold, color = NeonPurple, fontSize = 12.sp)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text("Enable /atlas responder", color = Color.White, fontSize = 13.sp)
+                Switch(checked = enabled, onCheckedChange = { enabled = it })
+            }
+            OutlinedTextField(
+                value = grid,
+                onValueChange = { grid = it },
+                label = { Text("Maidenhead Grid Locator (optional, e.g. JN18EU)", color = TextGray) },
+                modifier = Modifier.fillMaxWidth(),
+            )
+            OutlinedTextField(
+                value = rateLimitSecs,
+                onValueChange = { rateLimitSecs = it },
+                label = { Text("Per-node rate limit (seconds)", color = TextGray) },
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                modifier = Modifier.fillMaxWidth(),
+            )
+            OutlinedTextField(
+                value = maxReplyBytes,
+                onValueChange = { maxReplyBytes = it },
+                label = { Text("Max reply size (bytes, 256..65536)", color = TextGray) },
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                modifier = Modifier.fillMaxWidth(),
+            )
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                Text("Expose Heard stations", color = Color.White, fontSize = 12.sp)
+                Switch(checked = exposeHeard, onCheckedChange = { exposeHeard = it })
+            }
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                Text("Expose Aliases", color = Color.White, fontSize = 12.sp)
+                Switch(checked = exposeAliases, onCheckedChange = { exposeAliases = it })
+            }
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                Text("Expose Contacts", color = Color.White, fontSize = 12.sp)
+                Switch(checked = exposeContacts, onCheckedChange = { exposeContacts = it })
+            }
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                Text("Expose Static Routes", color = Color.White, fontSize = 12.sp)
+                Switch(checked = exposeRoutes, onCheckedChange = { exposeRoutes = it })
+            }
+            OutlinedTextField(
+                value = excludeHeard,
+                onValueChange = { excludeHeard = it },
+                label = { Text("Exclude Heard (CSV callsign/EID)", color = TextGray) },
+                modifier = Modifier.fillMaxWidth(),
+            )
+            OutlinedTextField(
+                value = excludeContacts,
+                onValueChange = { excludeContacts = it },
+                label = { Text("Exclude Contacts/Routes (CSV)", color = TextGray) },
+                modifier = Modifier.fillMaxWidth(),
+            )
+            Button(
+                onClick = {
+                    val rl = (rateLimitSecs.trim().toLongOrNull() ?: 30L).coerceAtLeast(0L)
+                    val maxB = (maxReplyBytes.trim().toIntOrNull() ?: 2048).coerceIn(256, 65_536)
+                    prefs.edit {
+                        putBoolean(PreferencesHelper.PREF_ATLAS_ENABLED, enabled)
+                        putString(PreferencesHelper.PREF_ATLAS_GRID, grid.trim().uppercase())
+                        putLong(PreferencesHelper.PREF_ATLAS_RATE_LIMIT_SECS, rl)
+                        putInt(PreferencesHelper.PREF_ATLAS_MAX_REPLY_BYTES, maxB)
+                        putBoolean(PreferencesHelper.PREF_ATLAS_EXPOSE_HEARD, exposeHeard)
+                        putBoolean(PreferencesHelper.PREF_ATLAS_EXPOSE_ALIASES, exposeAliases)
+                        putBoolean(PreferencesHelper.PREF_ATLAS_EXPOSE_CONTACTS, exposeContacts)
+                        putBoolean(PreferencesHelper.PREF_ATLAS_EXPOSE_ROUTES, exposeRoutes)
+                        putString(PreferencesHelper.PREF_ATLAS_EXCLUDE_HEARD, excludeHeard.trim())
+                        putString(PreferencesHelper.PREF_ATLAS_EXCLUDE_CONTACTS, excludeContacts.trim())
+                    }
+                    Toast.makeText(context, "Atlas settings saved", Toast.LENGTH_SHORT).show()
+                },
+                modifier = Modifier.fillMaxWidth(),
+                colors = ButtonDefaults.buttonColors(containerColor = NeonCyan, contentColor = Color.Black),
+            ) {
+                Text("SAVE ATLAS SETTINGS", fontWeight = FontWeight.Bold)
             }
         }
     }

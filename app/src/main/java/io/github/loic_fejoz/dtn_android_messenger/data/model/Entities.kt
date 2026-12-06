@@ -10,6 +10,7 @@ enum class ViewerType {
     MINIAPP,
     SENML_GRAPH,
     SENML_LAST,
+    ATLAS,
 }
 
 @Entity(
@@ -280,4 +281,30 @@ data class SystemLog(
     // INFO, WARN, ERROR
     val level: String,
     val message: String,
+)
+
+@Entity(
+    tableName = "atlas_heard",
+    primaryKeys = ["claName", "callsignUpper"],
+    indices = [Index(value = ["lastSeenMs"])],
+)
+data class AtlasHeardEntry(
+    val claName: String,
+    val callsignUpper: String,
+    val callsign: String,
+    val nodeId: String? = null,
+    val claType: String,
+    val source: Int,
+    val verified: Boolean = false,
+    val firstSeenMs: Long,
+    val lastSeenMs: Long,
+    val heardCount: Long = 1L,
+    val snrDb: Float? = null,
+    val freqHz: Long? = null,
+    val bwHz: Int? = null,
+    val grid: String? = null,
+    val lat: Double? = null,
+    val lon: Double? = null,
+    val altM: Float? = null,
+    val mode: String? = null,
 )

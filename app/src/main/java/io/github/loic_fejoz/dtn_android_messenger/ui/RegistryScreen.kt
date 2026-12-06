@@ -156,6 +156,7 @@ fun RegistryScreen(
                                                 ViewerType.MINIAPP -> Icons.Default.Home
                                                 ViewerType.SENML_GRAPH -> Icons.Default.Info
                                                 ViewerType.SENML_LAST -> Icons.AutoMirrored.Filled.List
+                                                ViewerType.ATLAS -> Icons.Default.Info
                                             },
                                         contentDescription = "Viewer type",
                                         tint = TextGray,

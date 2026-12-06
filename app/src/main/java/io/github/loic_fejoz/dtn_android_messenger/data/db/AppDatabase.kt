@@ -45,8 +45,9 @@ class Converters {
         BpsecKey::class,
         SystemLog::class,
         SenmlEntry::class,
+        AtlasHeardEntry::class,
     ],
-    version = 9,
+    version = 10,
     exportSchema = true,
 )
 @TypeConverters(Converters::class)
@@ -66,6 +67,8 @@ abstract class AppDatabase : RoomDatabase() {
     abstract fun systemLogDao(): SystemLogDao
 
     abstract fun senmlEntryDao(): SenmlEntryDao
+
+    abstract fun atlasHeardDao(): AtlasHeardDao
 
     companion object {
         val MIGRATION_3_4 =
@@ -178,6 +181,38 @@ abstract class AppDatabase : RoomDatabase() {
                         )
                         """.trimIndent(),
                     )
+                }
+            }
+
+        val MIGRATION_9_10 =
+            object : Migration(9, 10) {
+                override fun migrate(db: SupportSQLiteDatabase) {
+                    db.execSQL(
+                        """
+                        CREATE TABLE IF NOT EXISTS `atlas_heard` (
+                            `claName` TEXT NOT NULL,
+                            `callsignUpper` TEXT NOT NULL,
+                            `callsign` TEXT NOT NULL,
+                            `nodeId` TEXT,
+                            `claType` TEXT NOT NULL,
+                            `source` INTEGER NOT NULL,
+                            `verified` INTEGER NOT NULL DEFAULT 0,
+                            `firstSeenMs` INTEGER NOT NULL,
+                            `lastSeenMs` INTEGER NOT NULL,
+                            `heardCount` INTEGER NOT NULL DEFAULT 1,
+                            `snrDb` REAL,
+                            `freqHz` INTEGER,
+                            `bwHz` INTEGER,
+                            `grid` TEXT,
+                            `lat` REAL,
+                            `lon` REAL,
+                            `altM` REAL,
+                            `mode` TEXT,
+                            PRIMARY KEY(`claName`, `callsignUpper`)
+                        )
+                        """.trimIndent(),
+                    )
+                    db.execSQL("CREATE INDEX IF NOT EXISTS `index_atlas_heard_lastSeenMs` ON `atlas_heard` (`lastSeenMs`)")
                 }
             }
     }

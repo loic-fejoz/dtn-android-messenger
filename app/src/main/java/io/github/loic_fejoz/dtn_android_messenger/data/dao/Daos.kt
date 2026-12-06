@@ -265,3 +265,46 @@ interface SenmlEntryDao {
     @Query("SELECT MAX(displayOrder) FROM senml_entries WHERE serviceEid = :serviceEid")
     suspend fun getMaxOrder(serviceEid: String): Int?
 }
+
+@Dao
+interface AtlasHeardDao {
+    @Query("SELECT * FROM atlas_heard ORDER BY lastSeenMs DESC")
+    fun getAll(): Flow<List<AtlasHeardEntry>>
+
+    @Query("SELECT * FROM atlas_heard ORDER BY lastSeenMs DESC")
+    suspend fun getAllList(): List<AtlasHeardEntry>
+
+    @Query("SELECT * FROM atlas_heard WHERE lastSeenMs >= :minLastSeenMs ORDER BY lastSeenMs DESC")
+    suspend fun getRecentSince(minLastSeenMs: Long): List<AtlasHeardEntry>
+
+    @Query("SELECT * FROM atlas_heard WHERE claName = :claName AND callsignUpper = :callsignUpper LIMIT 1")
+    suspend fun getEntry(
+        claName: String,
+        callsignUpper: String,
+    ): AtlasHeardEntry?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertOrReplace(entry: AtlasHeardEntry)
+
+    @Query("DELETE FROM atlas_heard WHERE claName = :claName AND callsignUpper = :callsignUpper")
+    suspend fun deleteEntry(
+        claName: String,
+        callsignUpper: String,
+    )
+
+    @Query("DELETE FROM atlas_heard WHERE lastSeenMs < :cutoffMs")
+    suspend fun pruneOlderThan(cutoffMs: Long)
+
+    @Query(
+        """
+        DELETE FROM atlas_heard
+        WHERE rowid NOT IN (
+            SELECT rowid FROM atlas_heard ORDER BY lastSeenMs DESC LIMIT :maxEntries
+        )
+        """,
+    )
+    suspend fun pruneExcess(maxEntries: Int)
+
+    @Query("DELETE FROM atlas_heard")
+    suspend fun clearAll()
+}
