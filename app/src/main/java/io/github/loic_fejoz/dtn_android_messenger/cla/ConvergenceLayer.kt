@@ -692,13 +692,18 @@ private class ActiveTcpclSession(
             readerJob.join()
             isClosing = true
             outgoingChannel.close()
+            idleJob.cancel()
+            runCatching { socket.close() }
             while (true) {
                 val pending = outgoingChannel.tryReceive().getOrNull() ?: break
                 pending.completionDeferred.complete(false)
             }
+            // Allow writerJob to finish invoking onAcknowledged and completing any
+            // transfer whose final XFER_ACK arrived just before remote EOF.
+            withTimeoutOrNull(2000) {
+                writerJob.join()
+            }
             writerJob.cancel()
-            idleJob.cancel()
-            runCatching { socket.close() }
             onSessionClosed()
         }
     }
@@ -730,6 +735,10 @@ private class ActiveTcpclSession(
                 var offset = 0
                 var allSegmentsAcked = true
                 while (offset < totalSize) {
+                    if (isClosing) {
+                        allSegmentsAcked = false
+                        break
+                    }
                     val segLen = minOf(effectiveSegMru, totalSize - offset)
                     val isStart = (offset == 0)
                     val isEnd = (offset + segLen >= totalSize)
