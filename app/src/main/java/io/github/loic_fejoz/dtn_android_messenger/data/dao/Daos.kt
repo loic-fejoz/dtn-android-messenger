@@ -73,13 +73,60 @@ interface BundleRecordDao {
     fun getLatestReceived(): Flow<BundleRecord?>
 
     @Query(
-        "SELECT * FROM bundle_records WHERE sourceEid = :sourceEid AND creationTimestamp = :creationTime AND sequenceNumber = :seqNo LIMIT 1",
+        "SELECT * FROM bundle_records WHERE sourceEid = :sourceEid AND creationTimestamp = :creationTime AND sequenceNumber = :seqNo AND fragmentOffset = :fragmentOffset LIMIT 1",
     )
     suspend fun findDuplicate(
         sourceEid: String,
         creationTime: Long,
         seqNo: Long,
+        fragmentOffset: Long = 0L,
     ): BundleRecord?
+
+    @Query(
+        "UPDATE bundle_records SET sprayQuota = :sprayQuota, meshRoutingCbor = :meshRoutingCbor, deliveredPeersCsv = :deliveredPeersCsv WHERE bundleId = :id",
+    )
+    suspend fun updateSprayState(
+        id: String,
+        sprayQuota: Int?,
+        meshRoutingCbor: ByteArray?,
+        deliveredPeersCsv: String,
+    )
+
+    @Query("UPDATE bundle_records SET deliveredPeersCsv = :deliveredPeersCsv WHERE bundleId = :id")
+    suspend fun updateDeliveredPeers(
+        id: String,
+        deliveredPeersCsv: String,
+    )
+}
+
+@Dao
+interface BundleFragmentDao {
+    @Insert(onConflict = OnConflictStrategy.IGNORE)
+    suspend fun insertIgnore(fragment: BundleFragment): Long
+
+    @Query(
+        "SELECT * FROM bundle_fragments WHERE sourceEid = :sourceEid AND creationTimestamp = :creationTime AND sequenceNumber = :seqNo ORDER BY fragmentOffset ASC",
+    )
+    suspend fun getFragmentsForBundle(
+        sourceEid: String,
+        creationTime: Long,
+        seqNo: Long,
+    ): List<BundleFragment>
+
+    @Query(
+        "DELETE FROM bundle_fragments WHERE sourceEid = :sourceEid AND creationTimestamp = :creationTime AND sequenceNumber = :seqNo",
+    )
+    suspend fun deleteFragmentsForBundle(
+        sourceEid: String,
+        creationTime: Long,
+        seqNo: Long,
+    )
+
+    @Query("SELECT * FROM bundle_fragments WHERE (creationTimestamp + lifetimeMs) < :now")
+    suspend fun getExpired(now: Long): List<BundleFragment>
+
+    @Delete
+    suspend fun delete(fragment: BundleFragment)
 }
 
 @Dao

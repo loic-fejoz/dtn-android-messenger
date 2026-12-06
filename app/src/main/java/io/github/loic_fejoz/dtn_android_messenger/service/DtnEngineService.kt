@@ -31,6 +31,7 @@ class DtnEngineService : Service() {
 
     private val localServiceDao: LocalServiceDao by inject()
     private val bundleRecordDao: BundleRecordDao by inject()
+    private val bundleFragmentDao: BundleFragmentDao by inject()
     private val routingRuleDao: RoutingRuleDao by inject()
     private val convergenceProfileDao: ConvergenceProfileDao by inject()
     private val bpsecKeyDao: BpsecKeyDao by inject()
@@ -193,6 +194,7 @@ class DtnEngineService : Service() {
                 routingRuleDao = routingRuleDao,
                 convergenceProfileDao = convergenceProfileDao,
                 bpsecKeyDao = bpsecKeyDao,
+                localServiceDao = localServiceDao,
                 outboxRepository = outboxRepository,
                 timeProvider = timeProvider,
                 fileClaAdapter = fileClaAdapter,
@@ -407,21 +409,14 @@ class DtnEngineService : Service() {
             val bundle = Bpv7Parser.deserialize(bundleBytes)
             val primary = bundle.primaryBlock
             val payload = bundle.payloadBlock
-
-            // Hop limit check
-            val hopLimit = bundle.hopCountBlock?.hopLimit ?: 64
-            val hopCount = bundle.hopCountBlock?.hopCount ?: 0
-            val isHopLimitExceeded = hopCount >= hopLimit
-            if (isHopLimitExceeded) {
-                log("WARN", "Received bundle from ${primary.source.uri} reached/exceeded hop limit ($hopCount/$hopLimit). Storing locally without forwarding.")
-            }
-
-            // Duplicate check
             val creationTime = Bpv7Parser.fromDtnTimeMillis(primary.creationTimestamp.first)
             val seqNo = primary.creationTimestamp.second
-            val duplicate = bundleRecordDao.findDuplicate(primary.source.uri, creationTime, seqNo)
+            val fragOffset = primary.fragmentOffset ?: 0L
+
+            // Duplicate check (including fragmentOffset for transit fragments)
+            val duplicate = bundleRecordDao.findDuplicate(primary.source.uri, creationTime, seqNo, fragOffset)
             if (duplicate != null) {
-                log("INFO", "Duplicate bundle from ${primary.source.uri} (timestamp=$creationTime, seq=$seqNo) already exists. Discarding.")
+                log("INFO", "Duplicate bundle from ${primary.source.uri} (timestamp=$creationTime, seq=$seqNo, offset=$fragOffset) already exists. Discarding.")
                 return true // Already safely in local storage
             }
 
@@ -442,99 +437,236 @@ class DtnEngineService : Service() {
             }
             val bpsecStatus = verification.status
 
-            // Save payload to file
-            val bundleId = UUID.randomUUID().toString()
-            val payloadFile = persistPayloadFile(bundleId, payload.data)
-
-            // Verify if it is for local services on our node (supporting prefix/multicast match for multiple services)
             val localNodeBase = (prefs.getString("local_node_name", "dtn://my-node") ?: "dtn://my-node").trim()
             val localServices = localServiceDao.getAllList()
-            val (isLocal, matchedLocalServices) =
-                isLocalDestination(
-                    destinationEid = primary.destination.uri,
+            val routingConfig =
+                MeshRoutingEngine.NodeRoutingConfig(
                     localNodeBase = localNodeBase,
                     localServices = localServices,
+                    callsign = io.github.loic_fejoz.dtn_android_messenger.util.PreferencesHelper.getAprsCallsign(this),
+                    supportedAliases = io.github.loic_fejoz.dtn_android_messenger.util.PreferencesHelper.getAprsSupportedAliases(this),
+                    trappedAliases = io.github.loic_fejoz.dtn_android_messenger.util.PreferencesHelper.getAprsTrappedAliases(this),
+                    recordTreb = io.github.loic_fejoz.dtn_android_messenger.util.PreferencesHelper.isRecordTrebEnabled(this),
                 )
 
-            var isBibeDecapsulated = false
-            val isBibeCandidate =
-                isLocal &&
-                    depth < MAX_BIBE_DEPTH &&
-                    (
-                        (primary.bundleControlFlags and PrimaryBlock.FLAG_ADMIN_RECORD) != 0L ||
-                            primary.destination.uri.trimEnd('/').endsWith("/bibe", ignoreCase = true)
-                    )
-            if (isBibeCandidate) {
-                val innerBytesToProcess = BibeCodec.extractInnerBundleBytes(payload.data) { lvl, msg -> log(lvl, msg) }
-                if (innerBytesToProcess != null) {
-                    val innerAccepted = onBundleReceived(innerBytesToProcess, depth + 1)
-                    if (!innerAccepted) {
-                        log("ERROR", "Inner BIBE bundle ingestion failed; withholding outer XFER_ACK.")
+            val ingress =
+                MeshRoutingEngine.evaluateIngress(
+                    bundle = bundle,
+                    isDuplicate = false,
+                    currentSystemTimeMs = timeProvider.currentTimeMillis(),
+                    config = routingConfig,
+                )
+
+            when (ingress) {
+                is MeshRoutingEngine.IngressDecision.Drop -> {
+                    log("WARN", "Ingress rejected bundle from ${primary.source.uri}: ${ingress.reason}")
+                    return ingress.alreadyInStorage
+                }
+                is MeshRoutingEngine.IngressDecision.DeliverLocal -> {
+                    val matchedLocalServices = ingress.matchedServices
+                    var effectivePayloadBytes = payload.data
+                    var effectiveHopCount = bundle.hopCountBlock?.hopCount ?: 0
+                    val effectiveHopLimit = bundle.hopCountBlock?.hopLimit ?: 64
+                    var reassembledFragsToCleanup: List<BundleFragment> = emptyList()
+
+                    if (primary.isFragment && primary.totalApplicationDataLength != null) {
+                        val fragId = "${UUID.randomUUID()}_frag_$fragOffset"
+                        val fragFile = persistPayloadFile(fragId, payload.data)
+                        val fragEntity =
+                            BundleFragment(
+                                sourceEid = primary.source.uri,
+                                creationTimestamp = creationTime,
+                                sequenceNumber = seqNo,
+                                fragmentOffset = fragOffset,
+                                totalApplicationDataLength = primary.totalApplicationDataLength,
+                                destinationEid = primary.destination.uri,
+                                lifetimeMs = primary.lifetimeMs,
+                                payloadFilePath = fragFile.absolutePath,
+                                bpsecStatus = bpsecStatus,
+                                hopCount = effectiveHopCount,
+                                hopLimit = effectiveHopLimit,
+                                meshRoutingCbor = bundle.meshRoutingBlock?.data?.encodeCbor(),
+                                trebCbor = ingress.trebData?.encodeCbor(),
+                            )
+                        val (allFrags, reassembled) =
+                            ingestionMutex.withLock {
+                                val fragInserted = bundleFragmentDao.insertIgnore(fragEntity) != -1L
+                                if (!fragInserted) {
+                                    if (fragFile.exists()) fragFile.delete()
+                                    return@withLock Pair(emptyList<BundleFragment>(), null as ByteArray?)
+                                }
+                                val storedFrags = bundleFragmentDao.getFragmentsForBundle(primary.source.uri, creationTime, seqNo)
+                                val slices =
+                                    storedFrags.mapNotNull { f ->
+                                        val file = File(f.payloadFilePath)
+                                        if (file.exists()) {
+                                            Bpv7Fragmenter.FragmentSlice(f.fragmentOffset, file.readBytes())
+                                        } else {
+                                            null
+                                        }
+                                    }
+                                Pair(storedFrags, Bpv7Fragmenter.reassembleFragments(slices, primary.totalApplicationDataLength))
+                            }
+                        if (allFrags.isEmpty() && reassembled == null) {
+                            log("INFO", "Duplicate local fragment offset=$fragOffset discarded.")
+                            return true
+                        }
+                        if (reassembled == null) {
+                            log("INFO", "Stored local fragment offset=$fragOffset (${allFrags.size} fragment(s) buffered, awaiting remaining)")
+                            return true
+                        }
+                        effectivePayloadBytes = reassembled
+                        effectiveHopCount = allFrags.maxOfOrNull { it.hopCount } ?: effectiveHopCount
+                        reassembledFragsToCleanup = allFrags
+                        log("INFO", "Reassembled complete bundle (${effectivePayloadBytes.size} bytes) from ${allFrags.size} fragment(s)")
+                    }
+
+                    val bundleId = UUID.randomUUID().toString()
+                    val payloadFile = persistPayloadFile(bundleId, effectivePayloadBytes)
+
+                    var isBibeDecapsulated = false
+                    val isBibeCandidate =
+                        depth < MAX_BIBE_DEPTH &&
+                            (
+                                (primary.bundleControlFlags and PrimaryBlock.FLAG_ADMIN_RECORD) != 0L ||
+                                    primary.destination.uri.trimEnd('/').endsWith("/bibe", ignoreCase = true)
+                            )
+                    if (isBibeCandidate) {
+                        val innerBytesToProcess = BibeCodec.extractInnerBundleBytes(effectivePayloadBytes) { lvl, msg -> log(lvl, msg) }
+                        if (innerBytesToProcess != null) {
+                            val innerAccepted = onBundleReceived(innerBytesToProcess, depth + 1)
+                            if (!innerAccepted) {
+                                log("ERROR", "Inner BIBE bundle ingestion failed; withholding outer ACK.")
+                                if (payloadFile.exists()) payloadFile.delete()
+                                return false
+                            }
+                            isBibeDecapsulated = true
+                        }
+                    }
+
+                    val isMatchedBroadcast = matchedLocalServices.any { it.isBroadcast }
+                    val shouldForwardBroadcast =
+                        isMatchedBroadcast && (effectiveHopCount + 1 < effectiveHopLimit)
+
+                    val record =
+                        BundleRecord(
+                            bundleId = bundleId,
+                            destinationEid = primary.destination.uri,
+                            sourceEid = primary.source.uri,
+                            creationTimestamp = creationTime,
+                            sequenceNumber = seqNo,
+                            lifetimeMs = primary.lifetimeMs,
+                            payloadFilePath = payloadFile.absolutePath,
+                            state =
+                                if (isBibeDecapsulated) {
+                                    BundleState.DELIVERED
+                                } else if (shouldForwardBroadcast) {
+                                    BundleState.OUTBOX
+                                } else {
+                                    BundleState.RECEIVED
+                                },
+                            isRead = isBibeDecapsulated,
+                            bpsecStatus = bpsecStatus,
+                            hopCount = effectiveHopCount,
+                            hopLimit = effectiveHopLimit,
+                            previousNodeEid = if (shouldForwardBroadcast) bundle.previousNodeBlock?.previousNodeEid?.uri else null,
+                            meshRoutingCbor = if (shouldForwardBroadcast) bundle.meshRoutingBlock?.data?.encodeCbor() else null,
+                            sprayQuota =
+                                if (shouldForwardBroadcast) {
+                                    bundle.meshRoutingBlock?.data?.replicationControl?.quota ?: bundle.sprayPermitBlock?.quota
+                                } else {
+                                    null
+                                },
+                            sprayMode =
+                                if (shouldForwardBroadcast) {
+                                    bundle.meshRoutingBlock?.data?.replicationControl?.mode
+                                        ?: if (bundle.sprayPermitBlock != null) MeshBlocks.SPRAY_MODE_BINARY else null
+                                } else {
+                                    null
+                                },
+                            trebCbor = if (shouldForwardBroadcast) ingress.trebData?.encodeCbor() else null,
+                        )
+
+                    val inserted =
+                        ingestionMutex.withLock {
+                            val concurrentDup = bundleRecordDao.findDuplicate(primary.source.uri, creationTime, seqNo, 0L)
+                            if (concurrentDup != null) {
+                                false
+                            } else {
+                                val ok = bundleRecordDao.insertIgnore(record) != -1L
+                                if (ok && reassembledFragsToCleanup.isNotEmpty()) {
+                                    bundleFragmentDao.deleteFragmentsForBundle(primary.source.uri, creationTime, seqNo)
+                                }
+                                ok
+                            }
+                        }
+                    if (!inserted) {
                         if (payloadFile.exists()) payloadFile.delete()
-                        return false
+                        log("INFO", "Concurrent duplicate bundle from ${primary.source.uri} discarded.")
+                        return true
                     }
-                    isBibeDecapsulated = true
-                }
-            }
-
-            // Check if we also need to forward it (multicast/anycast or transit routing)
-            val nextHop = resolveNextHop(primary.destination.uri)
-            val isMatchedBroadcast = matchedLocalServices.any { it.isBroadcast }
-            val shouldForward = !isHopLimitExceeded && findProfileForNextHop(nextHop) != null && (!isLocal || isMatchedBroadcast)
-
-            val record =
-                BundleRecord(
-                    bundleId = bundleId,
-                    destinationEid = primary.destination.uri,
-                    sourceEid = primary.source.uri,
-                    creationTimestamp = creationTime,
-                    sequenceNumber = seqNo,
-                    lifetimeMs = primary.lifetimeMs,
-                    payloadFilePath = payloadFile.absolutePath,
-                    state =
-                        if (isBibeDecapsulated) {
-                            BundleState.DELIVERED
-                        } else if (shouldForward) {
-                            BundleState.OUTBOX
-                        } else {
-                            BundleState.RECEIVED
-                        },
-                    isRead = isBibeDecapsulated,
-                    bpsecStatus = bpsecStatus,
-                    hopCount = hopCount,
-                    hopLimit = hopLimit,
-                )
-
-            val inserted =
-                ingestionMutex.withLock {
-                    val concurrentDup = bundleRecordDao.findDuplicate(primary.source.uri, creationTime, seqNo)
-                    if (concurrentDup != null) {
-                        false
-                    } else {
-                        bundleRecordDao.insertIgnore(record) != -1L
+                    reassembledFragsToCleanup.forEach { f ->
+                        val file = File(f.payloadFilePath)
+                        if (file.exists()) file.delete()
                     }
+                    log("INFO", "Bundle $bundleId delivered locally. State: ${record.state}")
+                    updateTrigger.emit(Unit)
+
+                    if (!isBibeDecapsulated) {
+                        notifyLocalServices(matchedLocalServices, record, effectivePayloadBytes, creationTime)
+                    }
+                    if (shouldForwardBroadcast) {
+                        serviceScope.launch { flushQueue() }
+                    }
+                    return true
                 }
-            if (!inserted) {
-                if (payloadFile.exists()) payloadFile.delete()
-                log("INFO", "Concurrent duplicate bundle from ${primary.source.uri} (timestamp=$creationTime, seq=$seqNo) discarded.")
-                return true
-            }
-            log("INFO", "Bundle $bundleId inserted. State: ${record.state}")
-            updateTrigger.emit(Unit)
+                is MeshRoutingEngine.IngressDecision.AcceptTransit -> {
+                    val bundleId = UUID.randomUUID().toString()
+                    val payloadFile = persistPayloadFile(bundleId, payload.data)
 
-            if (isLocal && !isBibeDecapsulated) {
-                notifyLocalServices(matchedLocalServices, record, payload.data, creationTime)
-            }
+                    val record =
+                        BundleRecord(
+                            bundleId = bundleId,
+                            destinationEid = primary.destination.uri,
+                            sourceEid = primary.source.uri,
+                            creationTimestamp = creationTime,
+                            sequenceNumber = seqNo,
+                            lifetimeMs = primary.lifetimeMs,
+                            payloadFilePath = payloadFile.absolutePath,
+                            state = BundleState.TRANSIT,
+                            isRead = true,
+                            bpsecStatus = bpsecStatus,
+                            hopCount = ingress.hopCount,
+                            hopLimit = ingress.hopLimit,
+                            fragmentOffset = fragOffset,
+                            totalApplicationDataLength = primary.totalApplicationDataLength,
+                            previousNodeEid = ingress.previousNodeEid,
+                            meshRoutingCbor = ingress.meshRoutingData?.encodeCbor(),
+                            sprayQuota = ingress.sprayQuota,
+                            sprayMode = ingress.sprayMode,
+                            trebCbor = ingress.trebData?.encodeCbor(),
+                        )
 
-            if (shouldForward) {
-                // Forward immediately
-                log("INFO", "Received transit/multicast bundle targeting ${primary.destination.uri}. Forwarding immediately.")
-                serviceScope.launch {
-                    flushQueue()
+                    val inserted =
+                        ingestionMutex.withLock {
+                            val concurrentDup = bundleRecordDao.findDuplicate(primary.source.uri, creationTime, seqNo, fragOffset)
+                            if (concurrentDup != null) {
+                                false
+                            } else {
+                                bundleRecordDao.insertIgnore(record) != -1L
+                            }
+                        }
+                    if (!inserted) {
+                        if (payloadFile.exists()) payloadFile.delete()
+                        log("INFO", "Concurrent duplicate transit bundle from ${primary.source.uri} discarded.")
+                        return true
+                    }
+                    log("INFO", "Transit bundle $bundleId accepted (hop=${ingress.hopCount}/${ingress.hopLimit}, snw=${ingress.sprayQuota}).")
+                    updateTrigger.emit(Unit)
+                    serviceScope.launch { flushQueue() }
+                    return true
                 }
             }
-
-            return true
         } catch (e: Exception) {
             log("ERROR", "Error handling received bundle: " + android.util.Log.getStackTraceString(e))
             return false
@@ -652,6 +784,16 @@ class DtnEngineService : Service() {
                 bundleRecordDao.delete(record)
             }
             updateTrigger.emit(Unit)
+        }
+
+        val expiredFragments = bundleFragmentDao.getExpired(now)
+        if (expiredFragments.isNotEmpty()) {
+            log("INFO", "Eviction task: cleaning up ${expiredFragments.size} expired fragment(s)")
+            for (frag in expiredFragments) {
+                val file = File(frag.payloadFilePath)
+                if (file.exists()) file.delete()
+                bundleFragmentDao.delete(frag)
+            }
         }
 
         // Auto-prune logs older than 3 days to avoid database disk bloat

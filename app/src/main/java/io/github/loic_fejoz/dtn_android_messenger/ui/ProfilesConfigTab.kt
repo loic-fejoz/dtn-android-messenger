@@ -143,6 +143,8 @@ fun ProfilesConfigTab(
     var address by remember { mutableStateOf("") }
     var condition by remember { mutableStateOf("") }
     var profileId by remember { mutableStateOf("") }
+    var claAliases by remember { mutableStateOf("") }
+    var csclMru by remember { mutableStateOf("16384") }
     var editingProfileId by remember { mutableStateOf<String?>(null) }
     var editingIsPaused by remember { mutableStateOf(false) }
     var isSaving by remember { mutableStateOf(false) }
@@ -307,6 +309,23 @@ fun ProfilesConfigTab(
                     )
                 }
 
+                OutlinedTextField(
+                    value = claAliases,
+                    onValueChange = { claAliases = it },
+                    label = { Text("CLA Aliases (CSV for APRS, e.g. BT,VHF)", color = TextGray) },
+                    modifier = Modifier.fillMaxWidth(),
+                )
+
+                if (type == TriggerType.BLUETOOTH_ALWAYS) {
+                    OutlinedTextField(
+                        value = csclMru,
+                        onValueChange = { csclMru = it },
+                        label = { Text("CSCL-02 MRU (bytes, 260..65535)", color = TextGray) },
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+
                 Button(
                     enabled = !isSaving,
                     onClick = {
@@ -351,6 +370,12 @@ fun ProfilesConfigTab(
                                         ).show()
                                         return@launch
                                     }
+                                    val parsedMru =
+                                        if (type == TriggerType.BLUETOOTH_ALWAYS) {
+                                            (csclMru.trim().toIntOrNull() ?: 16384).coerceIn(260, 65535)
+                                        } else {
+                                            16384
+                                        }
                                     dao.insert(
                                         ConvergenceProfile(
                                             profileId = trimmedId,
@@ -359,6 +384,8 @@ fun ProfilesConfigTab(
                                             targetAddress = address,
                                             triggerCondition = intervalSec.toString(),
                                             isPaused = preservedPaused,
+                                            claAliases = claAliases.trim(),
+                                            csclMru = parsedMru,
                                         ),
                                     )
                                     if (previousTargetAddress != null && previousTargetAddress != address) {
@@ -387,6 +414,8 @@ fun ProfilesConfigTab(
                                     address = ""
                                     condition = ""
                                     profileId = ""
+                                    claAliases = ""
+                                    csclMru = "16384"
                                     editingProfileId = null
                                     editingIsPaused = false
                                 } finally {
@@ -395,6 +424,12 @@ fun ProfilesConfigTab(
                             }
                         } else {
                             isSaving = true
+                            val parsedMru =
+                                if (type == TriggerType.BLUETOOTH_ALWAYS) {
+                                    (csclMru.trim().toIntOrNull() ?: 16384).coerceIn(260, 65535)
+                                } else {
+                                    16384
+                                }
                             scope.launch {
                                 try {
                                     dao.insert(
@@ -405,12 +440,16 @@ fun ProfilesConfigTab(
                                             targetAddress = address,
                                             triggerCondition = condition,
                                             isPaused = preservedPaused,
+                                            claAliases = claAliases.trim(),
+                                            csclMru = parsedMru,
                                         ),
                                     )
                                     name = ""
                                     address = ""
                                     condition = ""
                                     profileId = ""
+                                    claAliases = ""
+                                    csclMru = "16384"
                                     editingProfileId = null
                                     editingIsPaused = false
                                 } finally {
@@ -439,6 +478,8 @@ fun ProfilesConfigTab(
                             type = profile.triggerType
                             condition = profile.triggerCondition ?: ""
                             address = profile.targetAddress
+                            claAliases = profile.claAliases
+                            csclMru = profile.csclMru.toString()
                             editingIsPaused = profile.isPaused
                             Toast.makeText(context, "Loaded profile for editing", Toast.LENGTH_SHORT).show()
                         },

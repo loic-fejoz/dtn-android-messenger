@@ -111,8 +111,13 @@ data class PrimaryBlock(
     val creationTimestamp: Pair<Long, Long>,
     val lifetimeMs: Long,
     val crc: ByteArray? = null,
+    val fragmentOffset: Long? = null,
+    val totalApplicationDataLength: Long? = null,
 ) {
     var rawBytes: ByteArray? = null
+
+    val isFragment: Boolean
+        get() = (bundleControlFlags and FLAG_IS_FRAGMENT) != 0L
 
     override fun equals(other: Any?): Boolean {
         if (this === other) return true
@@ -126,6 +131,8 @@ data class PrimaryBlock(
         if (reportTo != other.reportTo) return false
         if (creationTimestamp != other.creationTimestamp) return false
         if (lifetimeMs != other.lifetimeMs) return false
+        if (fragmentOffset != other.fragmentOffset) return false
+        if (totalApplicationDataLength != other.totalApplicationDataLength) return false
         if (crc != null) {
             if (other.crc == null) return false
             if (!crc.contentEquals(other.crc)) return false
@@ -144,12 +151,16 @@ data class PrimaryBlock(
         result = 31 * result + reportTo.hashCode()
         result = 31 * result + creationTimestamp.hashCode()
         result = 31 * result + lifetimeMs.hashCode()
+        result = 31 * result + (fragmentOffset?.hashCode() ?: 0)
+        result = 31 * result + (totalApplicationDataLength?.hashCode() ?: 0)
         result = 31 * result + (crc?.contentHashCode() ?: 0)
         return result
     }
 
     companion object {
+        const val FLAG_IS_FRAGMENT = 0x01L
         const val FLAG_ADMIN_RECORD = 0x02L
+        const val FLAG_MUST_NOT_FRAGMENT = 0x04L
     }
 }
 
@@ -180,10 +191,63 @@ data class PayloadBlock(
 
 data class HopCountBlock(
     val blockNumber: Int = 10,
-    val blockControlFlags: Long = 0,
+    val blockControlFlags: Long = MeshBlocks.BLOCK_FLAG_MUST_REPLICATE,
     val hopLimit: Int,
     val hopCount: Int,
 )
+
+data class PreviousNodeBlock(
+    val blockNumber: Int = MeshBlocks.BLOCK_TYPE_PREVIOUS_NODE,
+    val blockControlFlags: Long = MeshBlocks.BLOCK_FLAG_MUST_REPLICATE,
+    val previousNodeEid: Eid,
+)
+
+data class SprayPermitBlock(
+    val blockNumber: Int = MeshBlocks.BLOCK_TYPE_SPRAY_PERMIT,
+    val blockControlFlags: Long = MeshBlocks.BLOCK_FLAG_MUST_REPLICATE,
+    val quota: Int,
+)
+
+data class MeshRoutingBlock(
+    val blockNumber: Int = MeshBlocks.BLOCK_TYPE_MESH_ROUTING,
+    val blockControlFlags: Long = MeshBlocks.BLOCK_FLAG_MUST_REPLICATE,
+    val data: MeshRoutingData,
+)
+
+data class TrebBlock(
+    val blockNumber: Int = MeshBlocks.DEFAULT_BLOCK_TYPE_TREB,
+    val blockControlFlags: Long = MeshBlocks.BLOCK_FLAG_MUST_REPLICATE,
+    val data: TrebData,
+)
+
+data class RawCanonicalBlock(
+    val type: Int,
+    val blockNumber: Int,
+    val blockControlFlags: Long,
+    val crcType: Int = 0,
+    val data: ByteArray,
+) {
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (javaClass != other?.javaClass) return false
+        other as RawCanonicalBlock
+        if (type != other.type) return false
+        if (blockNumber != other.blockNumber) return false
+        if (blockControlFlags != other.blockControlFlags) return false
+        if (crcType != other.crcType) return false
+        if (!data.contentEquals(other.data)) return false
+        return true
+    }
+
+    override fun hashCode(): Int {
+        var result = type
+        result = 31 * result + blockNumber
+        result = 31 * result + blockControlFlags.hashCode()
+        result = 31 * result + crcType
+        result = 31 * result + data.contentHashCode()
+        return result
+    }
+}
 
 data class BibBlock(
     val blockNumber: Int = 2,
@@ -247,6 +311,11 @@ data class Bundle(
     val hopCountBlock: HopCountBlock? = null,
     val bibBlock: BibBlock? = null,
     val bibBlocks: List<BibBlock> = listOfNotNull(bibBlock),
+    val previousNodeBlock: PreviousNodeBlock? = null,
+    val sprayPermitBlock: SprayPermitBlock? = null,
+    val meshRoutingBlock: MeshRoutingBlock? = null,
+    val trebBlock: TrebBlock? = null,
+    val unknownBlocks: List<RawCanonicalBlock> = emptyList(),
 )
 
 object CrcHelper {
@@ -340,6 +409,18 @@ object Bpv7Parser {
 
         array.Add(primary.lifetimeMs)
 
+        val isFragment = (primary.bundleControlFlags and PrimaryBlock.FLAG_IS_FRAGMENT) != 0L
+        val hasFragmentFields = isFragment && primary.fragmentOffset != null && primary.totalApplicationDataLength != null
+        if (hasFragmentFields) {
+            val offset = primary.fragmentOffset!!
+            val totalLen = primary.totalApplicationDataLength!!
+            require(offset >= 0L) { "Fragment offset must be >= 0" }
+            require(totalLen > 0L) { "Total application data length must be > 0" }
+            array.Add(offset)
+            array.Add(totalLen)
+        }
+        val crcIndex = if (hasFragmentFields) 10 else 8
+
         when (primary.crcType) {
             1 -> {
                 val crcBytes =
@@ -347,8 +428,8 @@ object Bpv7Parser {
                         array.Add(CBORObject.FromObject(ByteArray(2)))
                         computeCrc16(array.EncodeToBytes())
                     }
-                if (array.size() > 8) {
-                    array.set(8, CBORObject.FromObject(crcBytes))
+                if (array.size() > crcIndex) {
+                    array.set(crcIndex, CBORObject.FromObject(crcBytes))
                 } else {
                     array.Add(CBORObject.FromObject(crcBytes))
                 }
@@ -359,8 +440,8 @@ object Bpv7Parser {
                         array.Add(CBORObject.FromObject(ByteArray(4)))
                         computeCrc32c(array.EncodeToBytes())
                     }
-                if (array.size() > 8) {
-                    array.set(8, CBORObject.FromObject(crcBytes))
+                if (array.size() > crcIndex) {
+                    array.set(crcIndex, CBORObject.FromObject(crcBytes))
                 } else {
                     array.Add(CBORObject.FromObject(crcBytes))
                 }
@@ -393,22 +474,38 @@ object Bpv7Parser {
 
         val lifetime = cbor[7].AsInt64Value()
 
+        val isFragment = (flags and PrimaryBlock.FLAG_IS_FRAGMENT) != 0L
+        val minFragArraySize = if (crcType == 0) 10 else 11
+        var fragmentOffset: Long? = null
+        var totalAppDataLength: Long? = null
+        val crcIndex: Int
+        if (isFragment && cbor.size() >= minFragArraySize) {
+            fragmentOffset = cbor[8].AsInt64Value()
+            totalAppDataLength = cbor[9].AsInt64Value()
+            require(fragmentOffset >= 0L && totalAppDataLength > 0L) {
+                "Invalid fragment bounds in PrimaryBlock: offset=$fragmentOffset, total=$totalAppDataLength"
+            }
+            crcIndex = 10
+        } else {
+            crcIndex = 8
+        }
+
         var crcBytes: ByteArray? = null
         if (crcType != 0) {
             require(crcType in 1..2) {
                 "Unsupported CRC type in PrimaryBlock: $crcType"
             }
-            require(cbor.size() >= 9) {
-                "Missing CRC field in PrimaryBlock: expected 9 elements for crcType $crcType, got ${cbor.size()}"
+            require(cbor.size() >= crcIndex + 1) {
+                "Missing CRC field in PrimaryBlock: expected ${crcIndex + 1} elements for crcType $crcType, got ${cbor.size()}"
             }
-            crcBytes = cbor[8].GetByteString()
+            crcBytes = cbor[crcIndex].GetByteString()
             val expectedLen = if (crcType == 1) 2 else 4
             require(crcBytes.size == expectedLen) {
                 "Invalid CRC length in PrimaryBlock: expected $expectedLen bytes, got ${crcBytes.size}"
             }
 
             val verifyArray = CBORObject.NewArray()
-            for (i in 0 until 8) {
+            for (i in 0 until crcIndex) {
                 verifyArray.Add(cbor[i])
             }
             if (crcType == 1) {
@@ -432,7 +529,19 @@ object Bpv7Parser {
             }
         }
 
-        return PrimaryBlock(version, flags, crcType, destination, source, reportTo, Pair(creationTime, seq), lifetime, crcBytes).apply {
+        return PrimaryBlock(
+            version = version,
+            bundleControlFlags = flags,
+            crcType = crcType,
+            destination = destination,
+            source = source,
+            reportTo = reportTo,
+            creationTimestamp = Pair(creationTime, seq),
+            lifetimeMs = lifetime,
+            crc = crcBytes,
+            fragmentOffset = fragmentOffset,
+            totalApplicationDataLength = totalAppDataLength,
+        ).apply {
             rawBytes = cbor.EncodeToBytes()
         }
     }
@@ -645,11 +754,105 @@ object Bpv7Parser {
         )
     }
 
+    fun serializePreviousNodeBlock(block: PreviousNodeBlock): CBORObject {
+        val dataBytes = block.previousNodeEid.toCbor().EncodeToBytes()
+        return serializeCanonicalBlock(
+            MeshBlocks.BLOCK_TYPE_PREVIOUS_NODE,
+            block.blockNumber,
+            block.blockControlFlags,
+            0,
+            dataBytes,
+        )
+    }
+
+    fun deserializePreviousNodeBlock(cbor: CBORObject): PreviousNodeBlock {
+        require(cbor.type == CBORType.Array && cbor.size() >= 5) {
+            "Invalid PreviousNodeBlock CBOR: expected array with size >= 5"
+        }
+        val number = cbor[1].AsInt32()
+        val flags = cbor[2].AsInt64Value()
+        val dataBytes = cbor[4].GetByteString()
+        val eidCbor = CBORObject.DecodeFromBytes(dataBytes)
+        return PreviousNodeBlock(number, flags, Eid.fromCbor(eidCbor))
+    }
+
+    private fun allocateUniqueBlockNumber(
+        preferred: Int,
+        used: MutableSet<Int>,
+    ): Int {
+        var candidate = if (preferred >= 2) preferred else 2
+        while (candidate in used) {
+            candidate++
+        }
+        used.add(candidate)
+        return candidate
+    }
+
     fun serialize(bundle: Bundle): ByteArray {
         val out = java.io.ByteArrayOutputStream()
         out.write(0x9F) // RFC 9171 §4.2.1: CBOR indefinite-length array start
         out.write(serializePrimaryBlock(bundle.primaryBlock).EncodeToBytes())
-        bundle.hopCountBlock?.let { out.write(serializeHopCountBlock(it).EncodeToBytes()) }
+
+        // Track block numbers to guarantee uniqueness across all canonical blocks (RFC 9171 §4.3.1).
+        val usedNumbers = mutableSetOf(bundle.payloadBlock.blockNumber)
+        bundle.bibBlocks.forEach { usedNumbers.add(it.blockNumber) }
+        bundle.unknownBlocks.forEach { usedNumbers.add(it.blockNumber) }
+
+        bundle.previousNodeBlock?.let { block ->
+            val bn = allocateUniqueBlockNumber(block.blockNumber, usedNumbers)
+            out.write(serializePreviousNodeBlock(block.copy(blockNumber = bn)).EncodeToBytes())
+        }
+        bundle.hopCountBlock?.let { block ->
+            val bn = allocateUniqueBlockNumber(block.blockNumber, usedNumbers)
+            out.write(serializeHopCountBlock(block.copy(blockNumber = bn)).EncodeToBytes())
+        }
+        bundle.sprayPermitBlock?.let { block ->
+            val bn = allocateUniqueBlockNumber(block.blockNumber, usedNumbers)
+            out.write(
+                serializeCanonicalBlock(
+                    MeshBlocks.BLOCK_TYPE_SPRAY_PERMIT,
+                    bn,
+                    block.blockControlFlags,
+                    0,
+                    MeshBlocks.encodeSprayPermit(block.quota),
+                ).EncodeToBytes(),
+            )
+        }
+        bundle.meshRoutingBlock?.let { block ->
+            val bn = allocateUniqueBlockNumber(block.blockNumber, usedNumbers)
+            out.write(
+                serializeCanonicalBlock(
+                    MeshBlocks.BLOCK_TYPE_MESH_ROUTING,
+                    bn,
+                    block.blockControlFlags,
+                    0,
+                    block.data.encodeCbor(),
+                ).EncodeToBytes(),
+            )
+        }
+        bundle.trebBlock?.let { block ->
+            val bn = allocateUniqueBlockNumber(block.blockNumber, usedNumbers)
+            out.write(
+                serializeCanonicalBlock(
+                    MeshBlocks.DEFAULT_BLOCK_TYPE_TREB,
+                    bn,
+                    block.blockControlFlags,
+                    0,
+                    block.data.encodeCbor(),
+                ).EncodeToBytes(),
+            )
+        }
+        bundle.unknownBlocks.forEach { block ->
+            out.write(
+                serializeCanonicalBlock(
+                    block.type,
+                    block.blockNumber,
+                    block.blockControlFlags,
+                    block.crcType,
+                    block.data,
+                ).EncodeToBytes(),
+            )
+        }
         bundle.bibBlocks.forEach { out.write(serializeBibBlock(it).EncodeToBytes()) }
         // RFC 9171 §4.3.1: Payload block MUST be the last block in the bundle
         out.write(
@@ -673,7 +876,12 @@ object Bpv7Parser {
         val primary = deserializePrimaryBlock(array[0])
         var payload: PayloadBlock? = null
         var hopCount: HopCountBlock? = null
+        var previousNode: PreviousNodeBlock? = null
+        var sprayPermit: SprayPermitBlock? = null
+        var meshRouting: MeshRoutingBlock? = null
+        var treb: TrebBlock? = null
         val bibBlocks = mutableListOf<BibBlock>()
+        val unknownBlocks = mutableListOf<RawCanonicalBlock>()
 
         for (i in 1 until array.size()) {
             val blockCbor = array[i]
@@ -682,15 +890,19 @@ object Bpv7Parser {
             }
             verifyCanonicalBlockCrc(blockCbor)
             val type = blockCbor[0].AsInt32()
+            val blockNumber = blockCbor[1].AsInt32()
             val blockFlags = blockCbor[2].AsInt64Value()
+            val blockCrcType = blockCbor[3].AsInt32()
             when (type) {
                 1 -> {
-                    val number = blockCbor[1].AsInt32()
                     val data = blockCbor[4].GetByteString()
                     payload =
-                        PayloadBlock(number, blockFlags, data).apply {
+                        PayloadBlock(blockNumber, blockFlags, data).apply {
                             rawBytes = blockCbor.EncodeToBytes()
                         }
+                }
+                MeshBlocks.BLOCK_TYPE_PREVIOUS_NODE -> {
+                    previousNode = deserializePreviousNodeBlock(blockCbor)
                 }
                 10 -> {
                     hopCount = deserializeHopCountBlock(blockCbor)
@@ -707,9 +919,33 @@ object Bpv7Parser {
                         "BPSec BCB (Block Type 12) is excluded for amateur radio cleartext compliance (ITU Article 25)",
                     )
                 }
+                MeshBlocks.BLOCK_TYPE_SPRAY_PERMIT -> {
+                    val data = blockCbor[4].GetByteString()
+                    sprayPermit = SprayPermitBlock(blockNumber, blockFlags, MeshBlocks.decodeSprayPermit(data))
+                }
+                MeshBlocks.BLOCK_TYPE_MESH_ROUTING -> {
+                    val data = blockCbor[4].GetByteString()
+                    meshRouting = MeshRoutingBlock(blockNumber, blockFlags, MeshRoutingData.decodeCbor(data))
+                }
+                MeshBlocks.DEFAULT_BLOCK_TYPE_TREB -> {
+                    val data = blockCbor[4].GetByteString()
+                    treb = TrebBlock(blockNumber, blockFlags, TrebData.decodeCbor(data))
+                }
                 else -> {
                     require((blockFlags and 0x04L) == 0L) {
                         "Unknown canonical block type $type requires bundle deletion (block flag 0x04)"
+                    }
+                    // RFC 9171 §4.2.4: Bit 4 (0x10) = Discard block if it can't be processed
+                    if ((blockFlags and 0x10L) == 0L) {
+                        unknownBlocks.add(
+                            RawCanonicalBlock(
+                                type = type,
+                                blockNumber = blockNumber,
+                                blockControlFlags = blockFlags,
+                                crcType = blockCrcType,
+                                data = blockCbor[4].GetByteString(),
+                            ),
+                        )
                     }
                 }
             }
@@ -726,6 +962,11 @@ object Bpv7Parser {
             hopCountBlock = hopCount,
             bibBlock = payloadBib,
             bibBlocks = bibBlocks,
+            previousNodeBlock = previousNode,
+            sprayPermitBlock = sprayPermit,
+            meshRoutingBlock = meshRouting,
+            trebBlock = treb,
+            unknownBlocks = unknownBlocks,
         )
     }
 

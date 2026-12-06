@@ -39,13 +39,14 @@ class Converters {
     entities = [
         LocalService::class,
         BundleRecord::class,
+        BundleFragment::class,
         RoutingRule::class,
         ConvergenceProfile::class,
         BpsecKey::class,
         SystemLog::class,
         SenmlEntry::class,
     ],
-    version = 8,
+    version = 9,
     exportSchema = true,
 )
 @TypeConverters(Converters::class)
@@ -53,6 +54,8 @@ abstract class AppDatabase : RoomDatabase() {
     abstract fun localServiceDao(): LocalServiceDao
 
     abstract fun bundleRecordDao(): BundleRecordDao
+
+    abstract fun bundleFragmentDao(): BundleFragmentDao
 
     abstract fun routingRuleDao(): RoutingRuleDao
 
@@ -130,6 +133,50 @@ abstract class AppDatabase : RoomDatabase() {
                     db.execSQL(
                         "CREATE UNIQUE INDEX IF NOT EXISTS `index_bundle_records_sourceEid_creationTimestamp_sequenceNumber` " +
                             "ON `bundle_records` (`sourceEid`, `creationTimestamp`, `sequenceNumber`)",
+                    )
+                }
+            }
+
+        val MIGRATION_8_9 =
+            object : Migration(8, 9) {
+                override fun migrate(db: SupportSQLiteDatabase) {
+                    db.execSQL("ALTER TABLE `bundle_records` ADD COLUMN `fragmentOffset` INTEGER NOT NULL DEFAULT 0")
+                    db.execSQL("ALTER TABLE `bundle_records` ADD COLUMN `totalApplicationDataLength` INTEGER")
+                    db.execSQL("ALTER TABLE `bundle_records` ADD COLUMN `previousNodeEid` TEXT")
+                    db.execSQL("ALTER TABLE `bundle_records` ADD COLUMN `meshRoutingCbor` BLOB")
+                    db.execSQL("ALTER TABLE `bundle_records` ADD COLUMN `sprayQuota` INTEGER")
+                    db.execSQL("ALTER TABLE `bundle_records` ADD COLUMN `sprayMode` INTEGER")
+                    db.execSQL("ALTER TABLE `bundle_records` ADD COLUMN `trebCbor` BLOB")
+                    db.execSQL("ALTER TABLE `bundle_records` ADD COLUMN `deliveredPeersCsv` TEXT NOT NULL DEFAULT ''")
+
+                    db.execSQL("DROP INDEX IF EXISTS `index_bundle_records_sourceEid_creationTimestamp_sequenceNumber`")
+                    db.execSQL(
+                        "CREATE UNIQUE INDEX IF NOT EXISTS `index_bundle_records_sourceEid_creationTimestamp_sequenceNumber_fragmentOffset` " +
+                            "ON `bundle_records` (`sourceEid`, `creationTimestamp`, `sequenceNumber`, `fragmentOffset`)",
+                    )
+
+                    db.execSQL("ALTER TABLE `convergence_profiles` ADD COLUMN `claAliases` TEXT NOT NULL DEFAULT ''")
+                    db.execSQL("ALTER TABLE `convergence_profiles` ADD COLUMN `csclMru` INTEGER NOT NULL DEFAULT 16384")
+
+                    db.execSQL(
+                        """
+                        CREATE TABLE IF NOT EXISTS `bundle_fragments` (
+                            `sourceEid` TEXT NOT NULL,
+                            `creationTimestamp` INTEGER NOT NULL,
+                            `sequenceNumber` INTEGER NOT NULL,
+                            `fragmentOffset` INTEGER NOT NULL,
+                            `totalApplicationDataLength` INTEGER NOT NULL,
+                            `destinationEid` TEXT NOT NULL,
+                            `lifetimeMs` INTEGER NOT NULL,
+                            `payloadFilePath` TEXT NOT NULL,
+                            `bpsecStatus` TEXT NOT NULL,
+                            `hopCount` INTEGER NOT NULL,
+                            `hopLimit` INTEGER NOT NULL,
+                            `meshRoutingCbor` BLOB,
+                            `trebCbor` BLOB,
+                            PRIMARY KEY(`sourceEid`, `creationTimestamp`, `sequenceNumber`, `fragmentOffset`)
+                        )
+                        """.trimIndent(),
                     )
                 }
             }

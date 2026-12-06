@@ -46,6 +46,7 @@ import androidx.navigation.NavController
 import coil.compose.AsyncImage
 import io.github.loic_fejoz.dtn_android_messenger.data.dao.LocalServiceDao
 import io.github.loic_fejoz.dtn_android_messenger.data.repository.BundleOutboxRepository
+import io.github.loic_fejoz.dtn_android_messenger.protocol.MeshBlocks
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -97,6 +98,13 @@ fun SendBundleScreen(
 
     var sourceService by remember { mutableStateOf(preFilledSourceService.ifEmpty { "chat" }) }
     var payloadText by remember { mutableStateOf(preFilledPayloadText) }
+
+    // Advanced Mesh Routing (APRS / Spray-and-Wait / TREB)
+    var showMeshOptions by remember { mutableStateOf(false) }
+    var aprsPathInput by remember { mutableStateOf("") }
+    var sprayQuotaInput by remember { mutableStateOf("") }
+    var sprayMode by remember { mutableIntStateOf(MeshBlocks.SPRAY_MODE_BINARY) }
+    var attachTreb by remember { mutableStateOf(false) }
 
     // File picker states
     var isFileMode by remember { mutableStateOf(preFilledFileUri.isNotEmpty()) }
@@ -650,6 +658,19 @@ fun SendBundleScreen(
                 }
             }
 
+            AdvancedMeshRoutingCard(
+                expanded = showMeshOptions,
+                onToggleExpanded = { showMeshOptions = !showMeshOptions },
+                aprsPathInput = aprsPathInput,
+                onAprsPathChange = { aprsPathInput = it },
+                sprayQuotaInput = sprayQuotaInput,
+                onSprayQuotaChange = { sprayQuotaInput = it },
+                sprayMode = sprayMode,
+                onSprayModeChange = { sprayMode = it },
+                attachTreb = attachTreb,
+                onAttachTrebChange = { attachTreb = it },
+            )
+
             Button(
                 onClick = {
                     if (destination.isBlank() || sourceService.isBlank()) {
@@ -753,12 +774,31 @@ fun SendBundleScreen(
                                 }
                             val calculatedLifetimeMs = parsedTtlValue * multiplier
 
+                            val parsedAprsPath = aprsPathInput.trim().takeIf { it.isNotEmpty() }
+                            if (parsedAprsPath != null) {
+                                runCatching {
+                                    MeshBlocks.parseAprsPath(parsedAprsPath)
+                                }.onFailure { err ->
+                                    Toast.makeText(context, "Invalid APRS path: ${err.message}", Toast.LENGTH_LONG).show()
+                                    return@launch
+                                }
+                            }
+                            val parsedSprayQuota = sprayQuotaInput.trim().takeIf { it.isNotEmpty() }?.toIntOrNull()
+                            if (sprayQuotaInput.trim().isNotEmpty() && (parsedSprayQuota == null || parsedSprayQuota < 1)) {
+                                Toast.makeText(context, "Spray-and-Wait quota must be an integer >= 1", Toast.LENGTH_SHORT).show()
+                                return@launch
+                            }
+
                             withContext(Dispatchers.IO) {
                                 outboxRepository.enqueuePayloadFile(
                                     sourceEid = resolvedSourceEid,
                                     destinationEid = destination,
                                     payloadFile = payloadFile,
                                     lifetimeMs = calculatedLifetimeMs,
+                                    aprsPath = parsedAprsPath,
+                                    sprayQuota = parsedSprayQuota,
+                                    sprayMode = sprayMode,
+                                    attachEmptyTreb = attachTreb,
                                 )
                             }
 
@@ -777,6 +817,98 @@ fun SendBundleScreen(
                 shape = RoundedCornerShape(12.dp),
             ) {
                 Text("QUEUE FOR TRANSMISSION", fontWeight = FontWeight.Bold)
+            }
+        }
+    }
+}
+
+@Composable
+private fun AdvancedMeshRoutingCard(
+    expanded: Boolean,
+    onToggleExpanded: () -> Unit,
+    aprsPathInput: String,
+    onAprsPathChange: (String) -> Unit,
+    sprayQuotaInput: String,
+    onSprayQuotaChange: (String) -> Unit,
+    sprayMode: Int,
+    onSprayModeChange: (Int) -> Unit,
+    attachTreb: Boolean,
+    onAttachTrebChange: (Boolean) -> Unit,
+) {
+    Card(
+        shape = RoundedCornerShape(12.dp),
+        colors = CardDefaults.cardColors(containerColor = GlassCardColor),
+        border = BorderStroke(1.dp, Color(0x11FFFFFF)),
+    ) {
+        Column(
+            modifier = Modifier.fillMaxWidth().padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            TextButton(
+                onClick = onToggleExpanded,
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Text(
+                    if (expanded) {
+                        "HIDE ADVANCED MESH ROUTING (APRS / SnW / TREB)"
+                    } else {
+                        "ADVANCED MESH ROUTING (APRS / SnW / TREB)"
+                    },
+                    color = NeonPurple,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 12.sp,
+                )
+            }
+            if (expanded) {
+                val aprsError =
+                    remember(aprsPathInput) {
+                        val trimmed = aprsPathInput.trim()
+                        if (trimmed.isEmpty()) {
+                            null
+                        } else {
+                            runCatching { MeshBlocks.parseAprsPath(trimmed) }.exceptionOrNull()?.message
+                        }
+                    }
+                OutlinedTextField(
+                    value = aprsPathInput,
+                    onValueChange = onAprsPathChange,
+                    label = { Text("APRS Path (e.g. WIDE1-1,F4JXQ-9)", color = TextGray) },
+                    isError = aprsError != null,
+                    supportingText = aprsError?.let { err -> { Text(err, color = GlowRed, fontSize = 11.sp) } },
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                OutlinedTextField(
+                    value = sprayQuotaInput,
+                    onValueChange = onSprayQuotaChange,
+                    label = { Text("Spray-and-Wait Quota L (optional, >= 1)", color = TextGray) },
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text("SnW Mode:", color = TextGray, fontSize = 12.sp)
+                    FilterChip(
+                        selected = sprayMode == MeshBlocks.SPRAY_MODE_BINARY,
+                        onClick = { onSprayModeChange(MeshBlocks.SPRAY_MODE_BINARY) },
+                        label = { Text("Binary") },
+                    )
+                    FilterChip(
+                        selected = sprayMode == MeshBlocks.SPRAY_MODE_SOURCE,
+                        onClick = { onSprayModeChange(MeshBlocks.SPRAY_MODE_SOURCE) },
+                        label = { Text("Source") },
+                    )
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text("Attach TREB (Traceroute Block 201)", color = Color.White, fontSize = 13.sp)
+                    Switch(checked = attachTreb, onCheckedChange = onAttachTrebChange)
+                }
             }
         }
     }

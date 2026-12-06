@@ -11,6 +11,31 @@ object PreferencesHelper {
     const val MAX_BUNDLE_SIZE_MB_LIMIT = 100
     const val PREF_ONBOARDING_COMPLETED = "pref_onboarding_completed"
 
+    const val PREF_APRS_CALLSIGN = "aprs_callsign"
+    const val PREF_APRS_SUPPORTED_ALIASES = "aprs_supported_aliases"
+    const val DEFAULT_APRS_SUPPORTED_ALIASES = "WIDE,BT"
+    const val PREF_APRS_TRAPPED_ALIASES = "aprs_trapped_aliases"
+    const val PREF_RECORD_TREB = "record_treb"
+
+    fun getAprsCallsign(context: Context): String =
+        getEncryptedSharedPreferences(context).getString(PREF_APRS_CALLSIGN, "")?.trim().orEmpty()
+
+    fun getAprsSupportedAliases(context: Context): Set<String> {
+        val raw =
+            getEncryptedSharedPreferences(context)
+                .getString(PREF_APRS_SUPPORTED_ALIASES, DEFAULT_APRS_SUPPORTED_ALIASES)
+                .orEmpty()
+        return raw.split(',').map { it.trim().uppercase() }.filter { it.isNotEmpty() }.toSet()
+    }
+
+    fun getAprsTrappedAliases(context: Context): Set<String> {
+        val raw = getEncryptedSharedPreferences(context).getString(PREF_APRS_TRAPPED_ALIASES, "").orEmpty()
+        return raw.split(',').map { it.trim().uppercase() }.filter { it.isNotEmpty() }.toSet()
+    }
+
+    fun isRecordTrebEnabled(context: Context): Boolean =
+        getEncryptedSharedPreferences(context).getBoolean(PREF_RECORD_TREB, false)
+
     @Volatile
     private var securePrefs: SharedPreferences? = null
 

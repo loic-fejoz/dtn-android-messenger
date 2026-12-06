@@ -6,7 +6,11 @@ import android.bluetooth.BluetoothSocket
 import android.content.Context
 import io.github.loic_fejoz.dtn_android_messenger.data.dao.SystemLogDao
 import io.github.loic_fejoz.dtn_android_messenger.data.model.SystemLog
+import io.github.loic_fejoz.dtn_android_messenger.protocol.Bpv7Fragmenter
+import io.github.loic_fejoz.dtn_android_messenger.protocol.Bpv7Parser
+import io.github.loic_fejoz.dtn_android_messenger.protocol.BundleCannotBeFragmentedException
 import io.github.loic_fejoz.dtn_android_messenger.util.PreferencesHelper
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -17,18 +21,21 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
-import java.io.IOException
-import java.io.InputStream
-import java.io.OutputStream
-import java.nio.ByteBuffer
 import java.util.Collections
 import java.util.UUID
-import kotlin.coroutines.cancellation.CancellationException
+import java.util.concurrent.ConcurrentHashMap
 
 class BluetoothClassicAdapter(
     private val context: Context,
     private val logDao: SystemLogDao,
 ) : ConvergenceLayerAdapter {
+    data class DiscoveredBtPeer(
+        val macAddress: String,
+        val nodeEid: String?,
+        val peerMru: Int,
+        val lastSeenMs: Long,
+    )
+
     override val name = "Bluetooth"
     private val sppUuid = UUID.fromString("00001101-0000-1000-8000-00805F9B34FB")
     private var serverJob: Job? = null
@@ -38,13 +45,21 @@ class BluetoothClassicAdapter(
     private var listener: (suspend (ByteArray) -> Boolean)? = null
 
     private val activeSockets = Collections.synchronizedList(mutableListOf<BluetoothSocket>())
+    private val activeSessions = Collections.synchronizedList(mutableListOf<CsclSession>())
     private val peerLocks = HashMap<String, Mutex>()
+    private val discoveredPeers = ConcurrentHashMap<String, DiscoveredBtPeer>()
     private var adapterScope: CoroutineScope? = null
 
-    companion object {
-        private const val INBOUND_READ_TIMEOUT_MS = 30_000L
-        private const val INBOUND_IDLE_TIMEOUT_MS = 120_000L
-    }
+    fun getDiscoveredPeers(): Map<String, DiscoveredBtPeer> = discoveredPeers.toMap()
+
+    private fun getLocalNodeEid(): String? =
+        runCatching {
+            PreferencesHelper
+                .getEncryptedSharedPreferences(context)
+                .getString("local_node_name", "dtn://my-node")
+                ?.trim()
+                ?.takeIf { it.isNotEmpty() }
+        }.getOrNull()
 
     private fun getPeerLock(targetAddress: String): Mutex {
         synchronized(peerLocks) {
@@ -57,7 +72,7 @@ class BluetoothClassicAdapter(
         msg: String,
     ) {
         adapterScope?.launch(Dispatchers.IO) {
-            logDao.insert(SystemLog(timestamp = System.currentTimeMillis(), level = level, message = "[Bluetooth] $msg"))
+            logDao.insert(SystemLog(timestamp = System.currentTimeMillis(), level = level, message = "[Bluetooth/CSCL] $msg"))
         }
     }
 
@@ -92,7 +107,7 @@ class BluetoothClassicAdapter(
                             // In Android 12+, we need BLUETOOTH_CONNECT.
                             serverSock = bluetoothAdapter.listenUsingRfcommWithServiceRecord("DtnMessenger", sppUuid)
                             serverSocket = serverSock
-                            log("INFO", "RFCOMM server socket opened")
+                            log("INFO", "RFCOMM CSCL-02 server socket opened")
                             while (isActive && bluetoothAdapter.isEnabled) {
                                 val socket = serverSock.accept()
                                 launch { handleIncomingRfcomm(socket) }
@@ -118,98 +133,48 @@ class BluetoothClassicAdapter(
 
     private suspend fun handleIncomingRfcomm(socket: BluetoothSocket) {
         activeSockets.add(socket)
-        log("INFO", "Bluetooth device connected")
-        var inputStream: InputStream? = null
+        val remoteAddress = runCatching { socket.remoteDevice?.address }.getOrNull() ?: "unknown"
+        log("INFO", "Bluetooth device connected ($remoteAddress) - starting CSCL-02 session")
+
+        val sessionClosed = kotlinx.coroutines.CompletableDeferred<Unit>()
+        val session =
+            CsclSession(
+                input = socket.inputStream,
+                output = socket.outputStream,
+                localNodeEid = getLocalNodeEid(),
+                localMru = CsclCodec.DEFAULT_BT_CSCL_MRU,
+                onBundleReceived = { bundleBytes ->
+                    log("INFO", "Received CSCL DATA frame (${bundleBytes.size} bytes) from $remoteAddress")
+                    listener?.invoke(bundleBytes) ?: false
+                },
+                onPeerHello = { nodeEid, peerMru ->
+                    val effectiveMru = if (peerMru > 0) peerMru else CsclCodec.DEFAULT_BT_CSCL_MRU
+                    discoveredPeers[remoteAddress] =
+                        DiscoveredBtPeer(
+                            macAddress = remoteAddress,
+                            nodeEid = nodeEid,
+                            peerMru = effectiveMru,
+                            lastSeenMs = System.currentTimeMillis(),
+                        )
+                    log("INFO", "CSCL HELLO from $remoteAddress: eid=${nodeEid ?: "<none>"}, peerMru=$effectiveMru")
+                },
+                onLog = { lvl, msg -> log(lvl, msg) },
+                onClose = { sessionClosed.complete(Unit) },
+            )
+        activeSessions.add(session)
         try {
-            inputStream = socket.inputStream
-            val sizeBuf = ByteArray(4)
-            while (socket.isConnected) {
-                val firstByte =
-                    coroutineScope {
-                        val idleWatchdog =
-                            launch {
-                                delay(INBOUND_IDLE_TIMEOUT_MS)
-                                log("INFO", "RFCOMM inbound connection idle timeout (${INBOUND_IDLE_TIMEOUT_MS}ms); closing socket")
-                                runCatching { socket.close() }
-                            }
-                        try {
-                            inputStream.read()
-                        } finally {
-                            idleWatchdog.cancel()
-                        }
-                    }
-                if (firstByte == -1) throw IOException("Stream closed")
-                sizeBuf[0] = firstByte.toByte()
-
-                val bundleBytes =
-                    coroutineScope {
-                        val watchdog =
-                            launch {
-                                delay(INBOUND_READ_TIMEOUT_MS)
-                                log("WARN", "RFCOMM inbound frame read timed out after ${INBOUND_READ_TIMEOUT_MS}ms; closing socket")
-                                runCatching { socket.close() }
-                            }
-                        try {
-                            var bytesRead = 1
-                            while (bytesRead < 4) {
-                                val read = inputStream.read(sizeBuf, bytesRead, 4 - bytesRead)
-                                if (read == -1) throw IOException("Stream closed")
-                                bytesRead += read
-                            }
-                            val length = ByteBuffer.wrap(sizeBuf).int
-                            val maxSizeBytes = PreferencesHelper.getMaxBundleSizeBytes(context)
-                            if (length <= 0 || length > maxSizeBytes) {
-                                log("WARN", "Invalid RFCOMM packet length: $length (exceeds max $maxSizeBytes bytes)")
-                                return@coroutineScope null
-                            }
-
-                            val payload =
-                                try {
-                                    ByteArray(length)
-                                } catch (_: OutOfMemoryError) {
-                                    log("WARN", "Memory allocation failed for RFCOMM packet length: $length")
-                                    return@coroutineScope null
-                                }
-                            var bodyRead = 0
-                            while (bodyRead < length) {
-                                val read = inputStream.read(payload, bodyRead, length - bodyRead)
-                                if (read == -1) throw IOException("Stream closed")
-                                bodyRead += read
-                            }
-                            payload
-                        } finally {
-                            watchdog.cancel()
-                        }
-                    } ?: break
-
-                log("INFO", "Received bundle via RFCOMM (${bundleBytes.size} bytes)")
-
-                val accepted =
-                    try {
-                        listener?.invoke(bundleBytes) ?: false
-                    } catch (e: CancellationException) {
-                        throw e
-                    } catch (e: Exception) {
-                        log("ERROR", "Error ingesting received RFCOMM bundle: ${e.message}")
-                        false
-                    }
-
-                if (accepted) {
-                    runCatching {
-                        socket.outputStream.write(1)
-                        socket.outputStream.flush()
-                    }
-                } else {
-                    log("WARN", "RFCOMM bundle ingestion failed or rejected; withholding ACK")
-                }
+            coroutineScope {
+                session.start(this, sendInitialHello = true)
+                sessionClosed.await()
             }
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            log("INFO", "RFCOMM session finished or failed: ${e.message}")
+            log("INFO", "RFCOMM CSCL session finished or failed: ${e.message}")
         } finally {
+            activeSessions.remove(session)
+            session.close()
             activeSockets.remove(socket)
-            runCatching { inputStream?.close() }
             runCatching { socket.close() }
         }
     }
@@ -217,6 +182,12 @@ class BluetoothClassicAdapter(
     override suspend fun sendBundles(
         bundles: List<Pair<ByteArray, (suspend () -> Unit)?>>,
         targetAddress: String,
+    ): Boolean = sendBundlesWithMru(bundles, targetAddress, CsclCodec.DEFAULT_BT_CSCL_MRU)
+
+    suspend fun sendBundlesWithMru(
+        bundles: List<Pair<ByteArray, (suspend () -> Unit)?>>,
+        targetAddress: String,
+        localConfiguredMru: Int = CsclCodec.DEFAULT_BT_CSCL_MRU,
     ): Boolean =
         withContext(Dispatchers.IO) {
             val nonEmpty = bundles.filter { it.first.isNotEmpty() }
@@ -226,44 +197,85 @@ class BluetoothClassicAdapter(
                 return@withContext false
             }
 
+            val localMaxTx =
+                if (localConfiguredMru > 0) localConfiguredMru else CsclCodec.DEFAULT_BT_CSCL_MRU
+
             getPeerLock(targetAddress).withLock {
                 var socket: BluetoothSocket? = null
-                var outputStream: OutputStream? = null
+                var session: CsclSession? = null
                 var allSuccess = true
                 try {
                     val device = bluetoothAdapter.getRemoteDevice(targetAddress)
-                    log("INFO", "Attempting RFCOMM connection to ${device.name ?: targetAddress} for ${nonEmpty.size} bundle(s)")
+                    log("INFO", "Attempting RFCOMM CSCL-02 connection to ${device.name ?: targetAddress} for ${nonEmpty.size} bundle(s)")
                     socket = device.createRfcommSocketToServiceRecord(sppUuid)
                     socket.connect()
 
-                    outputStream = socket.outputStream
-                    val inputStream = socket.inputStream
+                    val helloReceived = kotlinx.coroutines.CompletableDeferred<Unit>()
+                    val createdSession =
+                        CsclSession(
+                            input = socket.inputStream,
+                            output = socket.outputStream,
+                            localNodeEid = getLocalNodeEid(),
+                            localMru = localMaxTx,
+                            onBundleReceived = { bundleBytes ->
+                                listener?.invoke(bundleBytes) ?: false
+                            },
+                            onPeerHello = { nodeEid, peerMru ->
+                                val effectiveMru = if (peerMru > 0) peerMru else CsclCodec.DEFAULT_BT_CSCL_MRU
+                                discoveredPeers[targetAddress] =
+                                    DiscoveredBtPeer(
+                                        macAddress = targetAddress,
+                                        nodeEid = nodeEid,
+                                        peerMru = effectiveMru,
+                                        lastSeenMs = System.currentTimeMillis(),
+                                    )
+                                helloReceived.complete(Unit)
+                            },
+                            onLog = { lvl, msg -> log(lvl, msg) },
+                        )
+                    session = createdSession
+                    activeSessions.add(createdSession)
+                    val scope = adapterScope ?: this
+                    createdSession.start(scope, sendInitialHello = true)
+
+                    // Brief non-blocking wait (250ms) for peer's FRAME_HELLO so M_eff can adapt immediately if available.
+                    kotlinx.coroutines.withTimeoutOrNull(250L) { helloReceived.await() }
 
                     for ((bundleBytes, onAcknowledged) in nonEmpty) {
-                        val sizeBuf = ByteBuffer.allocate(4).putInt(bundleBytes.size).array()
-                        outputStream.write(sizeBuf)
-                        outputStream.write(bundleBytes)
-                        outputStream.flush()
+                        val peerMru = createdSession.peerMru ?: discoveredPeers[targetAddress]?.peerMru
+                        val mEff = minOf(localMaxTx, peerMru ?: localMaxTx)
 
-                        val activeSocket = socket
-                        val timeoutJob =
-                            launch {
-                                delay(5000)
-                                runCatching { activeSocket.close() }
-                            }
-                        val ackByte =
-                            try {
-                                inputStream.read()
-                            } catch (e: CancellationException) {
-                                throw e
-                            } catch (_: Exception) {
-                                -1
-                            } finally {
-                                timeoutJob.cancel()
+                        val framesToSend: List<ByteArray> =
+                            if (bundleBytes.size <= mEff) {
+                                listOf(bundleBytes)
+                            } else {
+                                try {
+                                    val parsedBundle = Bpv7Parser.deserialize(bundleBytes)
+                                    val frags = Bpv7Fragmenter.fragmentBundle(parsedBundle, mEff)
+                                    log("INFO", "Proactively fragmented bundle (${bundleBytes.size}B) into ${frags.size} fragment(s) for M_eff=$mEff B")
+                                    frags
+                                } catch (e: BundleCannotBeFragmentedException) {
+                                    log("WARN", "Rejecting oversized bundle (${bundleBytes.size}B > $mEff B) with FLAG_MUST_NOT_FRAGMENT: ${e.message}")
+                                    allSuccess = false
+                                    continue
+                                } catch (e: Exception) {
+                                    log("ERROR", "Failed to fragment bundle for CSCL M_eff=$mEff B: ${e.message}")
+                                    allSuccess = false
+                                    continue
+                                }
                             }
 
-                        if (ackByte != 1) {
-                            log("WARN", "No valid RFCOMM ACK received from $targetAddress (got $ackByte); withholding delivery confirmation")
+                        var bundleAcked = true
+                        for ((idx, fragmentBytes) in framesToSend.withIndex()) {
+                            val sent = createdSession.sendData(fragmentBytes, ackReq = true)
+                            if (!sent) {
+                                log("WARN", "CSCL fragment ${idx + 1}/${framesToSend.size} failed or unacknowledged to $targetAddress")
+                                bundleAcked = false
+                                break
+                            }
+                        }
+
+                        if (!bundleAcked) {
                             allSuccess = false
                             break
                         }
@@ -275,8 +287,9 @@ class BluetoothClassicAdapter(
                         } catch (e: Exception) {
                             log("ERROR", "Error executing onAcknowledged callback: ${e.message}")
                         }
-                        log("INFO", "Successfully sent and acknowledged bundle of size ${bundleBytes.size} to $targetAddress")
+                        log("INFO", "Successfully sent and CSCL-acknowledged bundle (${bundleBytes.size}B, ${framesToSend.size} frame(s)) to $targetAddress")
                     }
+                    createdSession.gracefulClose(500L)
                     allSuccess
                 } catch (e: CancellationException) {
                     throw e
@@ -287,7 +300,10 @@ class BluetoothClassicAdapter(
                     log("ERROR", "Failed to send bundle(s) to $targetAddress: ${e.message}")
                     false
                 } finally {
-                    runCatching { outputStream?.close() }
+                    session?.let {
+                        activeSessions.remove(it)
+                        it.close()
+                    }
                     runCatching { socket?.close() }
                 }
             }
@@ -304,6 +320,12 @@ class BluetoothClassicAdapter(
 
     override fun stop() {
         runCatching { serverSocket?.close() }
+        synchronized(activeSessions) {
+            for (s in activeSessions) {
+                s.close()
+            }
+            activeSessions.clear()
+        }
         synchronized(activeSockets) {
             for (socket in activeSockets) {
                 runCatching { socket.close() }

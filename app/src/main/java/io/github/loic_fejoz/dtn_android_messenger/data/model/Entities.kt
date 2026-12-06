@@ -64,7 +64,7 @@ data class LocalService(
 @Entity(
     tableName = "bundle_records",
     indices = [
-        Index(value = ["sourceEid", "creationTimestamp", "sequenceNumber"], unique = true),
+        Index(value = ["sourceEid", "creationTimestamp", "sequenceNumber", "fragmentOffset"], unique = true),
         Index(value = ["state"]),
         Index(value = ["destinationEid"]),
     ],
@@ -84,10 +84,142 @@ data class BundleRecord(
     val bpsecStatus: BpsecStatus,
     val hopCount: Int,
     val hopLimit: Int = 64,
+    val fragmentOffset: Long = 0L,
+    val totalApplicationDataLength: Long? = null,
+    val previousNodeEid: String? = null,
+    val meshRoutingCbor: ByteArray? = null,
+    val sprayQuota: Int? = null,
+    val sprayMode: Int? = null,
+    val trebCbor: ByteArray? = null,
+    val deliveredPeersCsv: String = "",
 ) {
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (javaClass != other?.javaClass) return false
+        other as BundleRecord
+        if (bundleId != other.bundleId) return false
+        if (destinationEid != other.destinationEid) return false
+        if (sourceEid != other.sourceEid) return false
+        if (creationTimestamp != other.creationTimestamp) return false
+        if (sequenceNumber != other.sequenceNumber) return false
+        if (lifetimeMs != other.lifetimeMs) return false
+        if (payloadFilePath != other.payloadFilePath) return false
+        if (state != other.state) return false
+        if (isRead != other.isRead) return false
+        if (bpsecStatus != other.bpsecStatus) return false
+        if (hopCount != other.hopCount) return false
+        if (hopLimit != other.hopLimit) return false
+        if (fragmentOffset != other.fragmentOffset) return false
+        if (totalApplicationDataLength != other.totalApplicationDataLength) return false
+        if (previousNodeEid != other.previousNodeEid) return false
+        if (meshRoutingCbor != null) {
+            if (other.meshRoutingCbor == null || !meshRoutingCbor.contentEquals(other.meshRoutingCbor)) return false
+        } else if (other.meshRoutingCbor != null) {
+            return false
+        }
+        if (sprayQuota != other.sprayQuota) return false
+        if (sprayMode != other.sprayMode) return false
+        if (trebCbor != null) {
+            if (other.trebCbor == null || !trebCbor.contentEquals(other.trebCbor)) return false
+        } else if (other.trebCbor != null) {
+            return false
+        }
+        if (deliveredPeersCsv != other.deliveredPeersCsv) return false
+        return true
+    }
+
+    override fun hashCode(): Int {
+        var result = bundleId.hashCode()
+        result = 31 * result + destinationEid.hashCode()
+        result = 31 * result + sourceEid.hashCode()
+        result = 31 * result + creationTimestamp.hashCode()
+        result = 31 * result + sequenceNumber.hashCode()
+        result = 31 * result + lifetimeMs.hashCode()
+        result = 31 * result + payloadFilePath.hashCode()
+        result = 31 * result + state.hashCode()
+        result = 31 * result + isRead.hashCode()
+        result = 31 * result + bpsecStatus.hashCode()
+        result = 31 * result + hopCount
+        result = 31 * result + hopLimit
+        result = 31 * result + fragmentOffset.hashCode()
+        result = 31 * result + (totalApplicationDataLength?.hashCode() ?: 0)
+        result = 31 * result + (previousNodeEid?.hashCode() ?: 0)
+        result = 31 * result + (meshRoutingCbor?.contentHashCode() ?: 0)
+        result = 31 * result + (sprayQuota ?: 0)
+        result = 31 * result + (sprayMode ?: 0)
+        result = 31 * result + (trebCbor?.contentHashCode() ?: 0)
+        result = 31 * result + deliveredPeersCsv.hashCode()
+        return result
+    }
+
     companion object {
         // 48 hours default lifetime in milliseconds (RFC 9171)
         const val DEFAULT_LIFETIME_MS = 48L * 3600L * 1000L
+    }
+}
+
+@Entity(
+    tableName = "bundle_fragments",
+    primaryKeys = ["sourceEid", "creationTimestamp", "sequenceNumber", "fragmentOffset"],
+)
+data class BundleFragment(
+    val sourceEid: String,
+    val creationTimestamp: Long,
+    val sequenceNumber: Long,
+    val fragmentOffset: Long,
+    val totalApplicationDataLength: Long,
+    val destinationEid: String,
+    val lifetimeMs: Long,
+    val payloadFilePath: String,
+    val bpsecStatus: BpsecStatus,
+    val hopCount: Int,
+    val hopLimit: Int,
+    val meshRoutingCbor: ByteArray? = null,
+    val trebCbor: ByteArray? = null,
+) {
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (javaClass != other?.javaClass) return false
+        other as BundleFragment
+        if (sourceEid != other.sourceEid) return false
+        if (creationTimestamp != other.creationTimestamp) return false
+        if (sequenceNumber != other.sequenceNumber) return false
+        if (fragmentOffset != other.fragmentOffset) return false
+        if (totalApplicationDataLength != other.totalApplicationDataLength) return false
+        if (destinationEid != other.destinationEid) return false
+        if (lifetimeMs != other.lifetimeMs) return false
+        if (payloadFilePath != other.payloadFilePath) return false
+        if (bpsecStatus != other.bpsecStatus) return false
+        if (hopCount != other.hopCount) return false
+        if (hopLimit != other.hopLimit) return false
+        if (meshRoutingCbor != null) {
+            if (other.meshRoutingCbor == null || !meshRoutingCbor.contentEquals(other.meshRoutingCbor)) return false
+        } else if (other.meshRoutingCbor != null) {
+            return false
+        }
+        if (trebCbor != null) {
+            if (other.trebCbor == null || !trebCbor.contentEquals(other.trebCbor)) return false
+        } else if (other.trebCbor != null) {
+            return false
+        }
+        return true
+    }
+
+    override fun hashCode(): Int {
+        var result = sourceEid.hashCode()
+        result = 31 * result + creationTimestamp.hashCode()
+        result = 31 * result + sequenceNumber.hashCode()
+        result = 31 * result + fragmentOffset.hashCode()
+        result = 31 * result + totalApplicationDataLength.hashCode()
+        result = 31 * result + destinationEid.hashCode()
+        result = 31 * result + lifetimeMs.hashCode()
+        result = 31 * result + payloadFilePath.hashCode()
+        result = 31 * result + bpsecStatus.hashCode()
+        result = 31 * result + hopCount
+        result = 31 * result + hopLimit
+        result = 31 * result + (meshRoutingCbor?.contentHashCode() ?: 0)
+        result = 31 * result + (trebCbor?.contentHashCode() ?: 0)
+        return result
     }
 }
 
@@ -109,6 +241,10 @@ data class ConvergenceProfile(
     // Wifi SSID, interval in mins, or poll interval in seconds (FILE_CLA)
     val triggerCondition: String? = null,
     val isPaused: Boolean = false,
+    // Comma-separated CLA/band aliases for APRS scoped routing (e.g. "BT,VHF")
+    val claAliases: String = "",
+    // CSCL-02 Maximum Receive Unit for Bluetooth RFCOMM links
+    val csclMru: Int = 16384,
 )
 
 @Entity(tableName = "bpsec_keys")

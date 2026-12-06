@@ -194,6 +194,8 @@ object ConfigBackupManager {
                 obj.put("targetAddress", p.targetAddress)
                 obj.put("triggerCondition", p.triggerCondition ?: JSONObject.NULL)
                 obj.put("isPaused", p.isPaused)
+                obj.put("claAliases", p.claAliases)
+                obj.put("csclMru", p.csclMru)
                 profilesArr.put(obj)
             }
             root.put("convergenceProfiles", profilesArr)
@@ -334,6 +336,8 @@ object ConfigBackupManager {
                         targetAddress = obj.getString("targetAddress"),
                         triggerCondition = if (obj.has("triggerCondition") && !obj.isNull("triggerCondition")) obj.getString("triggerCondition") else null,
                         isPaused = obj.optBoolean("isPaused", false),
+                        claAliases = obj.optString("claAliases", ""),
+                        csclMru = obj.optInt("csclMru", 16384),
                     ),
                 )
             }

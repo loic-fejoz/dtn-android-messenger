@@ -58,6 +58,10 @@ class BundleOutboxRepository(
         destinationEid: String,
         text: String,
         lifetimeMs: Long = BundleRecord.DEFAULT_LIFETIME_MS,
+        aprsPath: String? = null,
+        sprayQuota: Int? = null,
+        sprayMode: Int = io.github.loic_fejoz.dtn_android_messenger.protocol.MeshBlocks.SPRAY_MODE_BINARY,
+        attachEmptyTreb: Boolean = false,
     ): BundleRecord {
         val payloadsDir = File(context.filesDir, "payloads")
         if (!payloadsDir.exists()) payloadsDir.mkdirs()
@@ -73,6 +77,10 @@ class BundleOutboxRepository(
             payloadFile = payloadFile,
             bundleId = bundleId,
             lifetimeMs = lifetimeMs,
+            aprsPath = aprsPath,
+            sprayQuota = sprayQuota,
+            sprayMode = sprayMode,
+            attachEmptyTreb = attachEmptyTreb,
         )
     }
 
@@ -82,8 +90,50 @@ class BundleOutboxRepository(
         payloadFile: File,
         bundleId: String = payloadFile.nameWithoutExtension,
         lifetimeMs: Long = BundleRecord.DEFAULT_LIFETIME_MS,
+        aprsPath: String? = null,
+        sprayQuota: Int? = null,
+        sprayMode: Int = io.github.loic_fejoz.dtn_android_messenger.protocol.MeshBlocks.SPRAY_MODE_BINARY,
+        attachEmptyTreb: Boolean = false,
     ): BundleRecord {
         val (timestamp, seq) = nextTimestampAndSequence()
+        val trimmedPath = aprsPath?.trim()?.takeIf { it.isNotEmpty() }
+        val trajectoryControl =
+            trimmedPath?.let {
+                io.github.loic_fejoz.dtn_android_messenger.protocol.TrajectoryControl(
+                    pathElements = io.github.loic_fejoz.dtn_android_messenger.protocol.MeshBlocks.parseAprsPath(it),
+                    activeHopIndex = 0,
+                    allowSubstitution = true,
+                )
+            }
+        val validQuota = sprayQuota?.takeIf { it >= 1 }
+        val replicationControl =
+            validQuota?.let { q ->
+                io.github.loic_fejoz.dtn_android_messenger.protocol.ReplicationControl(
+                    quota = q,
+                    mode = sprayMode,
+                    phase =
+                        if (q > 1) {
+                            io.github.loic_fejoz.dtn_android_messenger.protocol.MeshBlocks.SPRAY_PHASE_DISSEMINATE
+                        } else {
+                            io.github.loic_fejoz.dtn_android_messenger.protocol.MeshBlocks.SPRAY_PHASE_WAIT
+                        },
+                )
+            }
+        val meshRoutingCbor =
+            if (trajectoryControl != null || replicationControl != null) {
+                io.github.loic_fejoz.dtn_android_messenger.protocol.MeshRoutingData(
+                    replicationControl = replicationControl,
+                    trajectoryControl = trajectoryControl,
+                ).encodeCbor()
+            } else {
+                null
+            }
+        val trebCbor =
+            if (attachEmptyTreb) {
+                io.github.loic_fejoz.dtn_android_messenger.protocol.TrebData().encodeCbor()
+            } else {
+                null
+            }
         val record =
             BundleRecord(
                 bundleId = bundleId,
@@ -97,6 +147,10 @@ class BundleOutboxRepository(
                 isRead = true,
                 bpsecStatus = BpsecStatus.UNVERIFIED,
                 hopCount = 0,
+                meshRoutingCbor = meshRoutingCbor,
+                sprayQuota = validQuota,
+                sprayMode = if (validQuota != null) sprayMode else null,
+                trebCbor = trebCbor,
             )
         bundleRecordDao.insert(record)
         return record
