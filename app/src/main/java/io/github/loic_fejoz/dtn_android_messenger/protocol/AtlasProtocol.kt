@@ -706,26 +706,30 @@ object AtlasProtocol {
                 4 -> if (v.type == CBORType.Boolean) isDigipeater = v.AsBoolean()
                 5 -> if (v.type == CBORType.TextString) grid = v.AsString()
                 6 -> if (v.type == CBORType.Map) aliases = decodeCborAliases(v)
-                7 -> if (v.type == CBORType.Array) {
-                    for (i in 0 until v.size()) {
-                        decodeCborHeard(v[i])?.let { heard.add(it) }
+                7 ->
+                    if (v.type == CBORType.Array) {
+                        for (i in 0 until v.size()) {
+                            decodeCborHeard(v[i])?.let { heard.add(it) }
+                        }
                     }
-                }
-                8 -> if (v.type == CBORType.Array) {
-                    for (i in 0 until v.size()) {
-                        decodeCborContact(v[i])?.let { contacts.add(it) }
+                8 ->
+                    if (v.type == CBORType.Array) {
+                        for (i in 0 until v.size()) {
+                            decodeCborContact(v[i])?.let { contacts.add(it) }
+                        }
                     }
-                }
-                9 -> if (v.type == CBORType.Array) {
-                    for (i in 0 until v.size()) {
-                        decodeCborGroup(v[i])?.let { groups.add(it) }
+                9 ->
+                    if (v.type == CBORType.Array) {
+                        for (i in 0 until v.size()) {
+                            decodeCborGroup(v[i])?.let { groups.add(it) }
+                        }
                     }
-                }
-                10 -> if (v.type == CBORType.Array) {
-                    for (i in 0 until v.size()) {
-                        decodeCborRoute(v[i])?.let { routes.add(it) }
+                10 ->
+                    if (v.type == CBORType.Array) {
+                        for (i in 0 until v.size()) {
+                            decodeCborRoute(v[i])?.let { routes.add(it) }
+                        }
                     }
-                }
                 11 -> if (v.type == CBORType.Boolean) truncated = v.AsBoolean()
             }
         }
@@ -754,40 +758,44 @@ object AtlasProtocol {
             if (!k.isNumber) continue
             val valObj = v[k]
             when (k.AsInt32()) {
-                0 -> if (valObj.type == CBORType.Array) {
-                    for (i in 0 until valObj.size()) {
-                        if (valObj[i].type == CBORType.TextString) supported.add(valObj[i].AsString())
-                    }
-                }
-                1 -> if (valObj.type == CBORType.Array) {
-                    for (i in 0 until valObj.size()) {
-                        if (valObj[i].type == CBORType.TextString) trapped.add(valObj[i].AsString())
-                    }
-                }
-                2 -> if (valObj.type == CBORType.Array) {
-                    for (i in 0 until valObj.size()) {
-                        val cm = valObj[i]
-                        if (cm.type == CBORType.Map) {
-                            var name = ""
-                            var type = ""
-                            val list = mutableListOf<String>()
-                            for (ck in cm.keys) {
-                                if (!ck.isNumber) continue
-                                val cv = cm[ck]
-                                when (ck.AsInt32()) {
-                                    0 -> if (cv.type == CBORType.TextString) name = cv.AsString()
-                                    1 -> if (cv.type == CBORType.TextString) type = cv.AsString()
-                                    2 -> if (cv.type == CBORType.Array) {
-                                        for (j in 0 until cv.size()) {
-                                            if (cv[j].type == CBORType.TextString) list.add(cv[j].AsString())
-                                        }
-                                    }
-                                }
-                            }
-                            claAliases.add(AtlasClaAlias(name, type, list))
+                0 ->
+                    if (valObj.type == CBORType.Array) {
+                        for (i in 0 until valObj.size()) {
+                            if (valObj[i].type == CBORType.TextString) supported.add(valObj[i].AsString())
                         }
                     }
-                }
+                1 ->
+                    if (valObj.type == CBORType.Array) {
+                        for (i in 0 until valObj.size()) {
+                            if (valObj[i].type == CBORType.TextString) trapped.add(valObj[i].AsString())
+                        }
+                    }
+                2 ->
+                    if (valObj.type == CBORType.Array) {
+                        for (i in 0 until valObj.size()) {
+                            val cm = valObj[i]
+                            if (cm.type == CBORType.Map) {
+                                var name = ""
+                                var type = ""
+                                val list = mutableListOf<String>()
+                                for (ck in cm.keys) {
+                                    if (!ck.isNumber) continue
+                                    val cv = cm[ck]
+                                    when (ck.AsInt32()) {
+                                        0 -> if (cv.type == CBORType.TextString) name = cv.AsString()
+                                        1 -> if (cv.type == CBORType.TextString) type = cv.AsString()
+                                        2 ->
+                                            if (cv.type == CBORType.Array) {
+                                                for (j in 0 until cv.size()) {
+                                                    if (cv[j].type == CBORType.TextString) list.add(cv[j].AsString())
+                                                }
+                                            }
+                                    }
+                                }
+                                claAliases.add(AtlasClaAlias(name, type, list))
+                            }
+                        }
+                    }
             }
         }
         return AtlasAliasSection(supported, trapped, claAliases)

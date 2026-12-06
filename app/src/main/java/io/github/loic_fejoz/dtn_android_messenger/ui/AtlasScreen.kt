@@ -478,8 +478,9 @@ private fun AtlasReplyCard(record: BundleRecord) {
                         Pair(null, "[Malformed CBOR Atlas reply (${bytes.size}B)]")
                     }
                 } else {
-                    val text = AtlasProtocol.decodeStrictUtf8(bytes)?.let(AtlasProtocol::sanitizeMultilineText)
-                        ?: "[Non-UTF8 reply (${bytes.size}B)]"
+                    val text =
+                        AtlasProtocol.decodeStrictUtf8(bytes)?.let(AtlasProtocol::sanitizeMultilineText)
+                            ?: "[Non-UTF8 reply (${bytes.size}B)]"
                     Pair(null, text)
                 }
             }

@@ -35,19 +35,22 @@ class CsclCodecTest {
             assertArrayEquals(input, dec)
         }
 
-        val emptyErr = assertThrows(CsclCodec.CobsDecodeException::class.java) {
-            CsclCodec.cobsDecode(byteArrayOf())
-        }
+        val emptyErr =
+            assertThrows(CsclCodec.CobsDecodeException::class.java) {
+                CsclCodec.cobsDecode(byteArrayOf())
+            }
         assertEquals(CsclCodec.CobsError.EMPTY_INPUT, emptyErr.error)
 
-        val zeroErr = assertThrows(CsclCodec.CobsDecodeException::class.java) {
-            CsclCodec.cobsDecode(byteArrayOf(0x00))
-        }
+        val zeroErr =
+            assertThrows(CsclCodec.CobsDecodeException::class.java) {
+                CsclCodec.cobsDecode(byteArrayOf(0x00))
+            }
         assertEquals(CsclCodec.CobsError.UNEXPECTED_ZERO, zeroErr.error)
 
-        val truncErr = assertThrows(CsclCodec.CobsDecodeException::class.java) {
-            CsclCodec.cobsDecode(byteArrayOf(0x05, 0x01))
-        }
+        val truncErr =
+            assertThrows(CsclCodec.CobsDecodeException::class.java) {
+                CsclCodec.cobsDecode(byteArrayOf(0x05, 0x01))
+            }
         assertEquals(CsclCodec.CobsError.TRUNCATED, truncErr.error)
     }
 

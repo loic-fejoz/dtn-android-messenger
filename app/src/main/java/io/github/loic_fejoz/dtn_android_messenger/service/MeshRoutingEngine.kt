@@ -15,8 +15,6 @@ import io.github.loic_fejoz.dtn_android_messenger.protocol.PathElement
 import io.github.loic_fejoz.dtn_android_messenger.protocol.PreviousNodeBlock
 import io.github.loic_fejoz.dtn_android_messenger.protocol.ReplicationControl
 import io.github.loic_fejoz.dtn_android_messenger.protocol.ScopedAlias
-import io.github.loic_fejoz.dtn_android_messenger.protocol.SprayPermitBlock
-import io.github.loic_fejoz.dtn_android_messenger.protocol.StrictTarget
 import io.github.loic_fejoz.dtn_android_messenger.protocol.TrajectoryControl
 import io.github.loic_fejoz.dtn_android_messenger.protocol.TrebBlock
 import io.github.loic_fejoz.dtn_android_messenger.protocol.TrebData
